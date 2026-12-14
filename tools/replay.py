@@ -5,11 +5,12 @@
 """
 
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-LOG_DIR = Path("data/logs")
+LOG_DIR = Path(os.getenv("MIRAGE_DATA_DIR", "data")) / "logs"
 
 
 def safe(text: str) -> str:

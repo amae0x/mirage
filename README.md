@@ -72,6 +72,20 @@ The attacker controls every character we read, so the honeypot is a target too.
 | Attack the person who reads the log | `replay.py` prints escape codes as text |
 | Spot it with `busybox MIRAI` | answers `MIRAI: applet not found`, as a real busybox does |
 
+## Running it in the cloud
+
+`deploy/` puts the honeypot on a disposable Azure VM, in a resource group of its own:
+
+```bash
+az login && deploy/azure.sh      # about a minute, then port 22 of the new VM is the honeypot
+deploy/logs.sh                   # copies the logs to data/cloud and lists the sessions
+az group delete --name mirage    # removes everything
+```
+
+- The real SSH moves to port 22022: keys only, reachable only from your own address.
+- The honeypot runs as a user with no shell, in a systemd sandbox, and cannot change its own code.
+- It cannot open a connection to anyone. The VM itself may only download updates (ports 80 and 443).
+
 ## Tests
 
 ```bash
