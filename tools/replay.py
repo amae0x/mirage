@@ -19,13 +19,22 @@ def safe(text: str) -> str:
     return "".join(ch if ch.isprintable() or ch in "\n\t" else ch.encode("unicode_escape").decode() for ch in text)
 
 
-def load() -> dict[str, list[dict]]:
+def load(log_dir: Path = LOG_DIR) -> dict[str, list[dict]]:
     sessions: dict[str, list[dict]] = defaultdict(list)
-    for path in sorted(LOG_DIR.glob("*.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
+    broken = 0
+    for path in sorted(log_dir.glob("*.jsonl")):
+        # Not splitlines(): it also cuts at U+2028, and an attacker can type that character
+        for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
+            if not line.strip():
+                continue
+            try:
                 rec = json.loads(line)
-                sessions[rec["session"]].append(rec)
+            except json.JSONDecodeError:  # the log was copied in the middle of a write
+                broken += 1
+                continue
+            sessions[rec["session"]].append(rec)
+    if broken:
+        print(f"[skipped {broken} broken line{'s' if broken > 1 else ''}]", file=sys.stderr)
     return sessions
 
 

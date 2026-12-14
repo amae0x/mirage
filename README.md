@@ -31,6 +31,7 @@ ssh root@localhost -p 2222       # in another terminal, any password works
 
 python tools/replay.py           # list of sessions
 python tools/replay.py 07b8d8be  # everything one attacker did
+python tools/dashboard.py        # two web pages with the statistics
 ```
 
 ## How it works
@@ -58,6 +59,18 @@ can, and the model is only asked about commands the code does not know:
 ./start.sh ai     # uses Ollama with qwen2.5:7b, or any OpenAI-compatible API (see below)
 ```
 
+## Dashboard
+
+`tools/dashboard.py` turns the logs into two plain HTML files in `data/`: how far the visitors got, connections over
+time, top user names, passwords, commands and download links.
+
+| Page | What is in it |
+|---|---|
+| `dashboard-private.html` | everything, with addresses and the commands Mirage could not answer yet |
+| `dashboard-public.html` | no addresses; a password or a command is shown only if 3 different addresses sent it |
+
+`123456` comes from every bot's list, but a password seen from one address may be somebody's real one.
+
 ## Defending the honeypot itself
 
 The attacker controls every character we read, so the honeypot is a target too.
@@ -69,7 +82,8 @@ The attacker controls every character we read, so the honeypot is a target too.
 | Freeze it with a regular expression (ReDoS) | `grep` patterns never reach Python's `re`, see `_line_test` in `commands/text.py`; our own patterns are tested with hostile lines |
 | Freeze it with a script that starts itself, or a long script started many times | 200 steps, 6 levels and 40,000 characters of script per line |
 | Fill the memory or the real disk | limits for files, sessions, output and the daily log |
-| Attack the person who reads the log | `replay.py` prints escape codes as text |
+| Attack the person who reads the log | `replay.py` prints escape codes as text; the dashboard escapes HTML, has no JavaScript and forbids the browser to run any |
+| Break the log with a U+2028 character, which Python's `splitlines()` takes for a line end | the log is cut only at `\n` |
 | Spot it with `busybox MIRAI` | answers `MIRAI: applet not found`, as a real busybox does |
 
 ## Running it in the cloud
@@ -78,7 +92,7 @@ The attacker controls every character we read, so the honeypot is a target too.
 
 ```bash
 az login && deploy/azure.sh      # about a minute, then port 22 of the new VM is the honeypot
-deploy/logs.sh                   # copies the logs to data/cloud and lists the sessions
+deploy/logs.sh                   # copies the logs to data/cloud, lists the sessions, updates the dashboard
 az group delete --name mirage    # removes everything
 ```
 
@@ -121,8 +135,9 @@ They include real SSH connections, 3000 random command lines, and attempts to ha
 - [x] Fake SSH server, JSONL logs, replay tool
 - [x] Fake disk and commands in code, optional LLM
 - [x] Limits against abuse, tests
-- [ ] Dashboard: top passwords, commands and download links
-- [ ] Run it on an isolated cloud VM and write up what real attackers did
+- [x] Dashboard: top passwords, commands and download links
+- [x] Run it on an isolated cloud VM
+- [ ] Write up what real attackers did
 
 ## Safety
 
