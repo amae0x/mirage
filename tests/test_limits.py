@@ -31,6 +31,8 @@ MAX_SECONDS = 1.5
     ["date +%999999999d", "head -n 99999999999999999999 /etc/passwd", "sleep 999999", "ping -c 9999 a"],
     ["wget http://[::1", "curl http://a:99999999/", "wget http://" + "a" * 4000],
     ["\n" * 4000 + "id"],
+    ["printf '" + "\\n" * 1900 + "' > a", "cat a a a > s", ". s;" * 200],  # ReDoS in our own parser, 200 times
+    ["printf '" + ";" * 3900 + "' > a", ". a;" * 200],
     ["base64 -w 1 /etc/passwd | base64 -w 1 | base64 -w 1 | base64 -w 1"],
 ])
 def test_one_line_cannot_hang_the_server(root, lines):

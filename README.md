@@ -66,8 +66,8 @@ The attacker controls every character we read, so the honeypot is a target too.
 |---|---|
 | Use it as a proxy to attack others | port forwarding, sftp, scp and agent forwarding are refused |
 | Make it download malware or ask a hostile DNS server | `wget`, `curl` and `ping` never touch the network |
-| Freeze it with a regular expression (ReDoS) | `grep` patterns never reach Python's `re`, see `_line_test` in `commands/text.py` |
-| Freeze it with a script that starts itself | 200 steps and 6 levels per line |
+| Freeze it with a regular expression (ReDoS) | `grep` patterns never reach Python's `re`, see `_line_test` in `commands/text.py`; our own patterns are tested with hostile lines |
+| Freeze it with a script that starts itself, or a long script started many times | 200 steps, 6 levels and 40,000 characters of script per line |
 | Fill the memory or the real disk | limits for files, sessions, output and the daily log |
 | Attack the person who reads the log | `replay.py` prints escape codes as text |
 | Spot it with `busybox MIRAI` | answers `MIRAI: applet not found`, as a real busybox does |

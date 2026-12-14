@@ -185,3 +185,15 @@ def test_llm_is_never_asked_when_it_is_off(root, monkeypatch):
     monkeypatch.setattr(llm, "chat", chat)
     assert root.type("docker ps") == "-bash: docker: command not found\n"
     assert root.events("output")[0]["unknown"] == ["docker"]
+
+
+def test_mkdir_p_makes_every_missing_folder_or_none(root, admin):
+    root.type("mkdir -p /tmp/a/b/c; echo x > /tmp/file")
+    assert root.type("find /tmp/a") == "/tmp/a\n/tmp/a/b\n/tmp/a/b/c\n"
+    assert root.type("mkdir -p /tmp/a/b/c") == ""
+    assert "Not a directory" in root.type("mkdir -p /tmp/file/b/c")
+    assert "No such file or directory" in root.type("mkdir /tmp/no/b")
+    assert "No space left on device" in root.type("mkdir -p /tmp/deep" + "/a" * 1500)
+    assert root.type("ls -d /tmp/deep").startswith("ls: cannot access")
+    assert "Permission denied" in admin.type("mkdir -p /etc/a/b")
+    assert admin.type("mkdir -p /tmp/mine/b; ls /tmp/mine") == "b\n"

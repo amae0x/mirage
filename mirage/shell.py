@@ -25,6 +25,7 @@ from .vfs import MAX_FILE_CHARS
 
 # Limits for one typed line. A script that calls itself must not keep our server busy.
 MAX_STEPS = 200
+MAX_PARSED_CHARS = 40_000  # one typed line may run a long script many times
 MAX_DEPTH = 6
 MAX_DELAY = 5.0
 MAX_GLOBS = 5
@@ -85,6 +86,7 @@ class FakeShell:
 
     def _start_line(self) -> None:
         self._steps_left = MAX_STEPS
+        self._chars_left = MAX_PARSED_CHARS
         self._delay_left = MAX_DELAY
         self._sources: set[str] = set()
         self._unknown: tuple[str, ...] = ()
@@ -120,6 +122,9 @@ class FakeShell:
     # ---------- lines and pipelines ----------
     async def _run_line(self, line: str, stdin: str, to_screen: bool, depth: int) -> Output:
         line = line[: self.cfg.max_command_length]
+        self._chars_left -= len(line)
+        if self._chars_left < 0:
+            return Output()
         if is_script(line):
             return await self._improvise("script", line, is_known=True)
         try:

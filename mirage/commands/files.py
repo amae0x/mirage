@@ -148,11 +148,9 @@ def mkdir(state: State, call: Call) -> Result:
         missing = [path]
         while "p" in flags and current.fs.get(posixpath.dirname(missing[0])) is None:
             missing = [posixpath.dirname(missing[0]), *missing]
-        for folder in missing:
-            current.check_write(folder)
-            new = Node(is_dir=True, owner=current.user, mode="rwxr-xr-x", mtime=current.now)
-            current = current.with_node(folder, new)
-        return current
+        current.check_write(missing[0])  # the others are inside a folder that this user has just made
+        new = Node(is_dir=True, owner=current.user, mode="rwxr-xr-x", mtime=current.now)
+        return current.with_folders(missing, new)
 
     return _for_each(state, paths, make, "mkdir: cannot create directory ‘{}’: {}")
 

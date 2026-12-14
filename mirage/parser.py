@@ -11,7 +11,8 @@ OPERATORS = ("&&", "||", ";", "|", "&", "\n")
 _REDIRECT = re.compile(r"(?:(?<!\S)(\d)|(&))?(>>|>)\s*(&\d|[^\s;|&<>]+)")
 _INPUT = re.compile(r"(?<!<)<\s*([^\s;|&<>(]+)")
 _VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+|\?|\$))")
-_SCRIPT = re.compile(r"(?:^|[;&|\n])\s*(?:(?:for|while|until|if|case|function)\s|\{|\S*__\s*\{)")
+# a piece never runs past the next separator: otherwise 4000 empty lines take 16 million steps (ReDoS)
+_SCRIPT = re.compile(r"(?:^|[;&|\n])[^\S\n]*(?:(?:for|while|until|if|case|function)\s|\{|[^\s;&|]*__\s*\{)")
 
 
 class BashSyntaxError(Exception):

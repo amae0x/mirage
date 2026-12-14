@@ -83,6 +83,10 @@ class FakeFS:
     def put(self, path: str, node: Node) -> "FakeFS":
         return self._with({path: replace(node, text=node.text[:MAX_FILE_CHARS])})
 
+    def put_folders(self, paths: list[str], node: Node) -> "FakeFS":
+        """All at once: one copy of the disk for every folder of a deep path would freeze the server."""
+        return self._with(dict.fromkeys(paths, node))
+
     def copy(self, source: str, target: str) -> "FakeFS":
         return self._with({target + path[len(source):]: self._nodes[path] for path in self.walk(source)})
 

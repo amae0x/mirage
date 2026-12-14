@@ -105,6 +105,9 @@ class State:
     def with_node(self, path: str, node: Node) -> "State":
         return self._changed(lambda: self.fs.put(path, node))
 
+    def with_folders(self, paths: list[str], node: Node) -> "State":
+        return self._changed(lambda: self.fs.put_folders(paths, node))
+
     def with_copy(self, source: str, target: str) -> "State":
         return self._changed(lambda: self.fs.copy(source, target))
 
