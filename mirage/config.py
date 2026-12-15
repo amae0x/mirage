@@ -1,12 +1,22 @@
 """All settings in one place. Every value can be overridden with an environment variable."""
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 
 def _env(name: str, default: str) -> str:
     return os.getenv(name, default)
+
+
+def _range(name: str, default: str) -> tuple[int, int]:
+    """"2-5" -> (2, 5)"""
+    text = _env(name, default)
+    m = re.fullmatch(r"(\d{1,3})-(\d{1,3})", text)
+    if m is None or int(m[1]) > int(m[2]):
+        raise ValueError(f"{name} must look like 2-5, not {text!r}")
+    return int(m[1]), int(m[2])
 
 
 @dataclass(frozen=True)
@@ -18,6 +28,9 @@ class Config:
     # The "legend" of the fake server
     hostname: str = field(default_factory=lambda: _env("MIRAGE_HOSTNAME", "prod-db-01"))
     ssh_banner: str = field(default_factory=lambda: _env("MIRAGE_BANNER", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"))
+    # From every address this many tries fail first (a random number in the range), then one works
+    # and stays the only one that works. A server that takes any password gives itself away.
+    login_fails: tuple[int, int] = field(default_factory=lambda: _range("MIRAGE_LOGIN_FAILS", "2-5"))
 
     # The LLM is optional. It answers only for commands that our own code does not know.
     # Backend: any OpenAI-compatible /chat/completions endpoint (Ollama by default)

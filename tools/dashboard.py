@@ -55,7 +55,7 @@ def bar(value: int, biggest: int) -> str:
 
 
 def funnel(stats: Stats) -> str:
-    steps = (("Connected", stats.connections), ("Tried a password", stats.logged_in),
+    steps = (("Connected", stats.connections), ("Tried a password", stats.logged_in), ("Got in", stats.got_in),
              ("Ran a command", stats.ran_commands), ("Wanted to download a file", stats.wanted_files))
     rows = "".join(f"<tr><th scope=row>{name}{bar(count, stats.connections)}</th><td>{count:,}</td>"
                    f"<td>{100 * count / max(stats.connections, 1):.0f}%</td></tr>" for name, count in steps)

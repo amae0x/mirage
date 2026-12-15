@@ -1,10 +1,11 @@
-"""The SSH part: accepts any login, then hands the session to FakeShell."""
+"""The SSH part: lets a login in after a few tries (auth.py), then hands the session to FakeShell."""
 
 import asyncio
 import uuid
 
 import asyncssh
 
+from .auth import LoginPolicy
 from .config import Config
 from .persona import motd
 from .session_log import EventLog
@@ -15,9 +16,10 @@ _sessions: dict[asyncssh.SSHServerConnection, str] = {}
 
 
 class HoneypotSSHServer(asyncssh.SSHServer):
-    def __init__(self, cfg: Config, log: EventLog):
+    def __init__(self, cfg: Config, log: EventLog, policy: LoginPolicy):
         self.cfg = cfg
         self.log = log
+        self.policy = policy
         self.session_id = uuid.uuid4().hex
         self._client_is_logged = False
 
@@ -35,7 +37,7 @@ class HoneypotSSHServer(asyncssh.SSHServer):
         _sessions.pop(self._conn, None)
         self.log.write(self.session_id, "disconnect")
 
-    # --- authentication: we let everyone in, but record what they tried ---
+    # --- authentication: everyone gets in after a few tries, and we record what they tried ---
     def begin_auth(self, username: str) -> bool:
         if not self._client_is_logged:  # in connection_made() the client has not introduced itself yet
             self._client_is_logged = True
@@ -46,8 +48,9 @@ class HoneypotSSHServer(asyncssh.SSHServer):
         return True
 
     def validate_password(self, username: str, password: str) -> bool:
-        self.log.write(self.session_id, "login", username=username, password=password)
-        return True
+        accepted = self.policy.check(self._conn.get_extra_info("peername")[0], username, password)
+        self.log.write(self.session_id, "login", username=username, password=password, accepted=accepted)
+        return accepted
 
 
 async def _talk(process: asyncssh.SSHServerProcess, shell: FakeShell, cfg: Config) -> None:
@@ -105,8 +108,9 @@ async def listen(cfg: Config) -> asyncssh.SSHAcceptor:
     """Port forwarding, sftp and scp stay off (asyncssh refuses them by default),
     so nobody can use the honeypot to attack others."""
     log = EventLog(cfg.log_dir, cfg.max_log_bytes)
+    policy = LoginPolicy(cfg.login_fails)  # one for the whole server: it counts tries across connections
     return await asyncssh.create_server(
-        lambda: HoneypotSSHServer(cfg, log),
+        lambda: HoneypotSSHServer(cfg, log, policy),
         cfg.host,
         cfg.port,
         server_host_keys=[load_host_key(cfg)],
@@ -123,5 +127,6 @@ async def listen(cfg: Config) -> asyncssh.SSHAcceptor:
 async def start(cfg: Config) -> None:
     await listen(cfg)
     print(f"Mirage listening on {cfg.host}:{cfg.port}  (LLM: {cfg.llm_model if cfg.llm_enabled else 'off'})")
-    print(f"Try it:  ssh root@localhost -p {cfg.port}   (any password works)")
+    low, high = cfg.login_fails
+    print(f"Try it:  ssh root@localhost -p {cfg.port}   (the first {low}-{high} passwords fail on purpose)")
     await asyncio.Future()  # run forever

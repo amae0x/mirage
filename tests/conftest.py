@@ -39,7 +39,7 @@ class Session:
 
 @pytest.fixture
 def cfg(tmp_path) -> Config:
-    return Config(host="127.0.0.1", port=0, data_dir=tmp_path / "data", llm_enabled=False)
+    return Config(host="127.0.0.1", port=0, data_dir=tmp_path / "data", llm_enabled=False, login_fails=(0, 0))
 
 
 @pytest.fixture

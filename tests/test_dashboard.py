@@ -18,8 +18,10 @@ def visit(ip: str, *events: dict, at: datetime = START) -> list[dict]:
     return [{"ts": at.isoformat(), "event": "connect", "src_ip": ip, "src_port": 1}, *events]
 
 
-def login(password: str, username: str = "root") -> dict:
-    return {"event": "login", "username": username, "password": password}
+def login(password: str, username: str = "root", accepted: bool | None = None) -> dict:
+    """Logs written before 2026-12-15 have no "accepted": then every login got in."""
+    known = {} if accepted is None else {"accepted": accepted}
+    return {"event": "login", "username": username, "password": password, **known}
 
 
 def command(line: str) -> dict:
@@ -41,10 +43,12 @@ def test_counts_how_far_every_visitor_got():
         visit("203.0.113.1", login("a")),
         visit("203.0.113.2", login("a"), command("id"), command("uname")),
         visit("203.0.113.3", login("b"), command("wget x"), {"event": "download", "command": "wget", "url": "http://x/"}),
+        visit("203.0.113.4", login("c", accepted=False), login("d", accepted=False)),
+        visit("203.0.113.4", login("e", accepted=False), login("f", accepted=True)),
     ))
-    assert (stats.connections, stats.sources) == (4, 3)
-    assert (stats.logged_in, stats.ran_commands, stats.wanted_files) == (3, 2, 1)
-    assert rows(stats, "passwords") == [("a", 2, 2), ("b", 1, 1)]
+    assert (stats.connections, stats.sources) == (6, 4)
+    assert (stats.logged_in, stats.got_in, stats.ran_commands, stats.wanted_files) == (5, 4, 2, 1)
+    assert rows(stats, "passwords") == [("a", 2, 2), *((password, 1, 1) for password in "bcdef")]
 
 
 def test_our_own_visits_are_left_out():

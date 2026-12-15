@@ -34,6 +34,16 @@ class State:
     env: Mapping[str, str] = field(default_factory=dict)
     history: tuple[str, ...] = ()
     exited: bool = False
+    arg0: str = "-bash"  # $0
+    args: tuple[str, ...] = ()  # $1 $2 ..., set by `set --`, `sh -c '...' a b` and function calls
+    functions: Mapping[str, str] = field(default_factory=dict)  # name -> body
+    # (pid, name) of our login shell and of every shell started inside it; $$ is the pid of the last one
+    shells: tuple[tuple[int, str], ...] = ((machine.SHELL_PID, "bash"),)
+    last_pid: int = machine.SHELL_PID  # the newest process: ps shows it as its own
+
+    @property
+    def pid(self) -> int:
+        return self.shells[-1][0]
 
     @property
     def is_root(self) -> bool:

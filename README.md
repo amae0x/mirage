@@ -2,7 +2,8 @@
 
 **An SSH honeypot: a fake server that lets attackers in and writes down everything they do.**
 
-Any password works. The attacker gets a convincing Ubuntu database server with files, processes, users
+After a few wrong passwords one works, as on a weak real server. The attacker gets a convincing Ubuntu
+database server with files, processes, users
 and a half-forgotten config with a database password. None of it exists: no command is ever executed,
 nothing is ever downloaded, and every step lands in a log.
 
@@ -27,7 +28,7 @@ Requires Python 3.11+.
 
 ```bash
 ./start.sh                       # light mode, about 50 MB of memory
-ssh root@localhost -p 2222       # in another terminal, any password works
+ssh root@localhost -p 2222       # in another terminal; the first 2-5 passwords fail on purpose
 
 python tools/replay.py           # list of sessions
 python tools/replay.py 07b8d8be  # everything one attacker did
@@ -37,7 +38,7 @@ python tools/dashboard.py        # two web pages with the statistics
 ## How it works
 
 ```
-attacker ──SSH──▶ server.py      accepts any login, records address, client and password
+attacker ──SSH──▶ server.py      lets a login in after a few tries (auth.py), records address, client and password
                      │
                   shell.py       joins commands like bash: | && || ; > 2>&1 $(...)
                      ├─ parser.py     cuts the line into commands
@@ -86,6 +87,21 @@ The attacker controls every character we read, so the honeypot is a target too.
 | Break the log with a U+2028 character, which Python's `splitlines()` takes for a line end | the log is cut only at `\n` |
 | Spot it with `busybox MIRAI` | answers `MIRAI: applet not found`, as a real busybox does |
 
+## Bots that test whether the shell is real
+
+On its first evening online one bot logged in 75 times, each time with a new password, and ran the same 13
+checks. Mirage failed four of them and the bot left without running anything else:
+
+| The bot checked | Real Linux | Mirage before | Now |
+|---|---|---|---|
+| `"$((260*359+67))"` | `93407` | printed the sum as text | counts like bash: 64-bit, C operators, `arithmetic.py` |
+| `"$$"` in two new shells | two different pids | `48213` every time | every new process gets a higher pid |
+| `set -- a b; echo "$#\|$1\|$2"` | `2\|a\|b` | `$#\|\|` | `$#`, `$1`, `$@`, `set --`, `shift`, `sh -c '...' a b` |
+| `f() { ...; }; f value` | runs the function | "unknown script" | functions with their own `$1` |
+| any password | one password works | every password worked | 2-5 tries fail first, then one works and stays the only one |
+
+All 13 lines from the log now get the same answers as from real bash; the test is in `tests/test_shell.py`.
+
 ## Running it in the cloud
 
 `deploy/` puts the honeypot on a disposable Azure VM, in a resource group of its own:
@@ -118,6 +134,7 @@ They include real SSH connections, 3000 random command lines, and attempts to ha
 | `MIRAGE_HOSTNAME` | `prod-db-01` | fake hostname |
 | `MIRAGE_DATA_DIR` | `data` | logs and the host key |
 | `MIRAGE_IDLE_TIMEOUT` | `300` | seconds before a silent session is closed |
+| `MIRAGE_LOGIN_FAILS` | `2-5` | how many tries fail before one works, a random number in this range per address |
 | `MIRAGE_LLM` | `0` | `1` = ask the LLM about unknown commands |
 | `MIRAGE_LLM_URL` | Ollama on localhost | OpenAI-compatible `/chat/completions` URL |
 | `MIRAGE_LLM_MODEL` | `qwen2.5:7b` | model name |
@@ -125,10 +142,10 @@ They include real SSH connections, 3000 random command lines, and attempts to ha
 
 ## Known limits
 
-- Loops, conditions, functions, `$((...))` and `<<EOF` are logged but not understood: they print nothing.
+- Loops, conditions and `<<EOF` are logged but not understood: they print nothing.
+- A function is known from the start of the line that defines it, not from the point where bash would learn it.
 - Interactive programs (`vim`, `top`, `mysql`) do not open.
 - A "downloaded" file has a size but no contents, so reading it gives `Input/output error`.
-- Any password works at the first try, which a careful human may find suspicious.
 
 ## Roadmap
 

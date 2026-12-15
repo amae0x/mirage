@@ -92,12 +92,13 @@ def date(state: State, call: Call) -> Result:
 # ---------- resources ----------
 def ps(state: State, call: Call) -> Result:
     flags = "".join(call.args).replace("-", "")
-    processes = machine.processes(state.user)
-    own = [(48213, "bash"), (48377, "ps")]
+    processes = machine.processes(state.user, state.shells[0][0])
+    own = [*state.shells, (state.last_pid, "ps")]
     if not set(flags) & set("aexA"):
         return Result("    PID TTY          TIME CMD\n" + join_lines([f"{pid:>7} pts/0    00:00:00 {name}"
                                                                          for pid, name in own]))
-    me = machine.Process(state.user, 48377, f"ps {' '.join(call.args)}", 1592, 7480, "R+", "pts/0", started_now=True)
+    me = machine.Process(state.user, state.last_pid, f"ps {' '.join(call.args)}", 1592, 7480, "R+", "pts/0",
+                         started_now=True)
     boot_day = f"{state.booted:%b%d}"
     lines = []
     for p in (*processes, me):
@@ -238,10 +239,30 @@ def _false(state: State, call: Call) -> Result:
     return Result(code=1)
 
 
+def set_options(state: State, call: Call) -> Result:
+    """set -- a b  gives $1 and $2. Options like -e or -o pipefail are accepted and change nothing."""
+    args, n = call.args, 0
+    while n < len(args) and args[n][:1] in ("-", "+") and args[n] != "--":
+        n += 2 if args[n] in ("-o", "+o") else 1
+    if n < len(args) and args[n] == "--":
+        n += 1
+    elif n >= len(args):
+        return Result()
+    return Result(state=replace(state, args=args[n:]))
+
+
+def shift(state: State, call: Call) -> Result:
+    count = int(call.args[0]) if call.args and re.fullmatch(r"[0-9]{1,9}", call.args[0]) else 1
+    if count > len(state.args):
+        return Result(code=1)
+    return Result(state=replace(state, args=state.args[count:]))
+
+
 # part of bash itself, so they have no file in /usr/bin
 BUILTINS: dict[str, Command] = {
-    "export": export, "unset": unset, "history": history, "exit": leave, "logout": leave,
-    **{name: _silent for name in ("alias", "unalias", "set", "ulimit", "umask", "disown", "wait", "shopt", ":")},
+    "export": export, "unset": unset, "history": history, "exit": leave, "logout": leave, "set": set_options,
+    "shift": shift,
+    **{name: _silent for name in ("alias", "unalias", "ulimit", "umask", "disown", "wait", "shopt", ":")},
 }
 
 COMMANDS: dict[str, Command] = {

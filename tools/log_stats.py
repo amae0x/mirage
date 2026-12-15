@@ -43,7 +43,8 @@ class Table:
 class Stats:
     connections: int
     sources: int
-    logged_in: int
+    logged_in: int  # tried a password
+    got_in: int  # one of the passwords worked
     ran_commands: int
     wanted_files: int
     first: datetime | None
@@ -118,6 +119,8 @@ def collect(sessions: dict[str, list[dict]], own_addresses: Set[str] = frozenset
         connections=len(visits),
         sources=len({ip for ip, _ in visits}),
         logged_in=visits_with("login"),
+        got_in=sum(any(event["event"] == "login" and event.get("accepted", True) for event in events)
+                   for _, events in visits),  # logs before 2026-12-15 have no "accepted": every login got in
         ran_commands=visits_with("command"),
         wanted_files=visits_with("download"),
         first=min(moments, default=None),

@@ -10,6 +10,7 @@ KERNEL = "5.15.0-105-generic"
 KERNEL_BUILD = "#115-Ubuntu SMP Mon Apr 15 09:52:04 UTC 2024"
 UPTIME_AT_START = timedelta(days=47, hours=6, minutes=12)
 LOAD = "0.08, 0.05, 0.01"
+SHELL_PID = 48213  # around here the pids of new SSH sessions were when the honeypot started
 
 CPU_MODEL = "Intel(R) Xeon(R) Gold 6140 CPU @ 2.30GHz"
 CPU_COUNT = 4
@@ -84,12 +85,12 @@ _SERVICES = (
 )
 
 
-def processes(user: str) -> tuple[Process, ...]:
-    """The whole list, the attacker's own session is at the end."""
+def processes(user: str, shell_pid: int = SHELL_PID) -> tuple[Process, ...]:
+    """The whole list, the attacker's own session is at the end. Every session has its own shell_pid."""
     kernel = tuple(Process("root", 2 + n, f"[{name}]", stat="I<" if "wq" in name else "S")
                    for n, name in enumerate(_KERNEL_THREADS))
     session = (
-        Process("root", 48190, f"sshd: {user}@pts/0", 10896, 17172, "Ss", started_now=True),
-        Process(user, 48213, "-bash", 5204, 8736, "Ss", "pts/0", started_now=True),
+        Process("root", shell_pid - 23, f"sshd: {user}@pts/0", 10896, 17172, "Ss", started_now=True),
+        Process(user, shell_pid, "-bash", 5204, 8736, "Ss", "pts/0", started_now=True),
     )
     return (_SERVICES[0], *kernel, *_SERVICES[1:], *session)

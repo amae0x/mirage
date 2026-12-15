@@ -1,7 +1,10 @@
+import re
+
 import pytest
 
-from mirage.parser import (BashSyntaxError, Redirect, Step, expand_variables, find_blocks, is_script, split_line,
-                           take_input, take_redirects, to_words)
+from mirage.arithmetic import ArithmeticFailure, evaluate
+from mirage.parser import (BashSyntaxError, Redirect, Step, expand_arithmetic, expand_variables, find_blocks, is_script,
+                           split_line, take_functions, take_input, take_redirects, to_words)
 
 
 def test_splits_by_every_operator():
@@ -52,11 +55,44 @@ def test_finds_substitutions():
 
 
 @pytest.mark.parametrize("line", ["for i in 1 2; do echo $i; done", "if true; then id; fi", ":(){ :|:& };:",
-                                  "while true; do id; done", "echo $((1+2))", "echo $(id", "{ id; }"])
+                                  "while true; do id; done", "echo $(id", "{ id; }"])
 def test_programs_are_recognised(line):
     assert is_script(line)
 
 
-@pytest.mark.parametrize("line", ["echo 'for x'", 'echo "a; if b"', "ls -la", "echo $(id)", "(id; pwd) | wc"])
+@pytest.mark.parametrize("line", ["echo 'for x'", 'echo "a; if b"', "ls -la", "echo $(id)", "(id; pwd) | wc",
+                                  "echo $((1+2))"])
 def test_normal_lines_are_not_programs(line):
     assert not is_script(line)
+
+
+def test_expands_variables_like_bash_does_with_numbers_and_specials():
+    env = {"1": "a", "#": "2", "$": "48213", "@": "a b"}
+    assert expand_variables('echo $1x $# $$ "$@" ${1}', env) == 'echo ax 2 48213 "a b" a'
+
+
+def test_counts_only_outside_single_quotes():
+    assert expand_arithmetic("echo $((1+2)) \"$((X*2))\" '$((3))'", {"X": "4"}) == "echo 3 \"8\" '$((3))'"
+
+
+@pytest.mark.parametrize("expression, error", [
+    ("1/0", "division by 0"), ("1+", "operand expected"), ("2**-1", "exponent less than 0"), ("08", "value too great"),
+    ("1 2", "syntax error in expression"), ("$(id)", "operand expected"),
+    ("(" * 300 + "1" + ")" * 300, "recursion level exceeded"), ("A", "recursion level exceeded"),
+])
+def test_bad_arithmetic_is_an_error(expression, error):
+    with pytest.raises(BashSyntaxError, match=re.escape(error)):
+        expand_arithmetic(f"echo $(({expression}))", {"A": "A"})
+
+
+def test_takes_function_definitions_out_of_the_line():
+    assert take_functions("f() { echo a; }; function g { id; }; f") == (":; :; f", (("f", "echo a;"), ("g", "id;")))
+    assert take_functions("echo 'f() { x; }'") == ("echo 'f() { x; }'", ())
+    assert take_functions(":(){ :|:& };:")[1] == ()  # the fork bomb stays a script
+    assert not is_script(take_functions("f() { id; }; f")[0])
+    assert take_functions("f() { echo {a,b} ${HOME}; }")[1] == (("f", "echo {a,b} ${HOME};"),)
+
+
+def test_a_bracket_left_open_is_named():
+    with pytest.raises(ArithmeticFailure, match="missing `\\)'"):
+        evaluate("(1", {})

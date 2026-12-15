@@ -34,6 +34,16 @@ MAX_SECONDS = 1.5
     ["printf '" + "\\n" * 1900 + "' > a", "cat a a a > s", ". s;" * 200],  # ReDoS in our own parser, 200 times
     ["printf '" + ";" * 3900 + "' > a", ". a;" * 200],
     ["base64 -w 1 /etc/passwd | base64 -w 1 | base64 -w 1 | base64 -w 1"],
+    # functions and $((...)), added after a bot checked them on 2026-12-14
+    ["; f()" * 800, ";" + " " * 4000 + "f", "f" * 4000 + "() { x; }"],
+    ["f() { f; f; }; f", "g() { g | g; }; g"],
+    [f"f{n}() {{ echo {n}; }}" for n in range(300)] + ["f299"],
+    ["echo $((" + "(" * 2000 + "1" + ")" * 2000 + "))", "echo $((" + "-" * 4000 + "1))", "echo $((" * 1300],
+    ["echo $((" + "2**" * 1300 + "2))", "echo $((" + "1+" * 2000 + "1))", "A=A; echo $((A))", "echo $((9" + "9" * 4080 + "))"],
+    ["set -- " + "a " * 2000, "echo $@ $@ $@ $@", "shift 99999999999"],
+    # every name doubles the work: 2**40 steps without a budget
+    ["export " + " ".join(f"V{n}=V{n + 1}+V{n + 1}" for n in range(40)) + " V40=1", "echo $((V0))"],
+    ["export A=" + "1+" * 2000 + "1", "echo $((" + "$A+" * 900 + "0))"],
 ])
 def test_one_line_cannot_hang_the_server(root, lines):
     start = time.monotonic()

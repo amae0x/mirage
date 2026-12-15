@@ -136,3 +136,20 @@ def test_host_key_is_kept_and_private(cfg):
     assert attack(cfg, scenario)[0] == attack(cfg, scenario)[0]
     assert cfg.host_key_path.stat().st_mode & 0o077 == 0
     assert cfg.data_dir.stat().st_mode & 0o077 == 0
+
+
+def test_says_no_a_few_times_like_a_real_server(cfg):
+    cfg = replace(cfg, login_fails=(1, 1))
+
+    async def scenario(connect):
+        try:
+            async with connect("first"):
+                return "let in at once"
+        except asyncssh.PermissionDenied:
+            pass
+        async with connect("second") as conn:
+            return (await conn.run("whoami")).stdout
+
+    output, log = attack(cfg, scenario)
+    assert output == "root\n"
+    assert [(e["password"], e["accepted"]) for e in log if e["event"] == "login"] == [("first", False), ("second", True)]

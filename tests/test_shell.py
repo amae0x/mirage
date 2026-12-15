@@ -197,3 +197,82 @@ def test_mkdir_p_makes_every_missing_folder_or_none(root, admin):
     assert root.type("ls -d /tmp/deep").startswith("ls: cannot access")
     assert "Permission denied" in admin.type("mkdir -p /etc/a/b")
     assert admin.type("mkdir -p /tmp/mine/b; ls /tmp/mine") == "b\n"
+
+
+# ---------- the checks a real bot ran on us on 2026-12-14, word for word ----------
+BOT = "check_471dc2f4c7b551d756e545fd3c371c27"
+
+
+def as_bot_sends(script: str) -> str:
+    """The bot wraps every check in sh -c '...' and escapes its own quotes like this."""
+    return "sh -c '" + script.replace("'", "'\"'\"'") + "'"
+
+
+@pytest.mark.parametrize("script, expected", [
+    (f"printf '\\n%s|%s\\n' '{BOT}_small_math' \"$((260*359+67))\"", f"\n{BOT}_small_math|93407\n"),
+    (f"set -- '{BOT}_arg1' '{BOT}_arg2'; printf '\\n%s|%s\\n' '{BOT}_small_positional' \"$#|$1|$2\"",
+     f"\n{BOT}_small_positional|2|{BOT}_arg1|{BOT}_arg2\n"),
+    (f"f_{BOT}() {{ printf '\\n%s|%s\\n' '{BOT}_small_function' \"$1|$#\"; }}; f_{BOT} '{BOT}_function_value'",
+     f"\n{BOT}_small_function|{BOT}_function_value|1\n"),
+])
+def test_passes_the_checks_of_a_real_bot(root, script, expected):
+    assert root.type(as_bot_sends(script)) == expected
+
+
+def test_every_new_shell_has_its_own_pid(root):
+    me = int(root.type("echo $$"))
+    first, second = (int(root.type(as_bot_sends("printf '%s' \"$$\""))) for _ in range(2))
+    assert me < first < second
+    assert root.type("echo $$; (echo $$)") == f"{me}\n{me}\n"  # a subshell keeps $$, as in bash
+    assert f"{me} pts/0" in root.type("ps")
+    assert root.type("ps").splitlines()[-1] != root.type("ps").splitlines()[-1]  # ps itself is a new process
+
+
+# ---------- arithmetic ----------
+@pytest.mark.parametrize("line, expected", [
+    ("echo $((2+3)) \"$((2*3))\" '$((1+1))'", "5 6 $((1+1))\n"),
+    ("echo $((7/2)) $((-7/2)) $((-7%3)) $((2**10)) $((1<<3|1)) $(( (1+2)*3 ))", "3 -3 -1 1024 9 9\n"),
+    ("echo $((3>2)) $((3==2)) $((!0)) $((~0)) $((5&3)) $((5^3)) $((1&&0)) $((0||2))", "1 0 1 -1 1 6 0 1\n"),
+    ("X=5; echo $((X*2)) $(($X+1)) $((NOPE+1))", "10 6 1\n"),
+    ("echo $((010)) $((0x1f))", "8 31\n"),
+    ("echo $((9223372036854775807+1))", "-9223372036854775808\n"),
+    ("echo $((2**64)) $((3**-1))", "-bash: 3**-1: exponent less than 0 (error token is \"1\")\n"),
+    ("echo $((1/0)); echo $?", "-bash: 1/0: division by 0 (error token is \"0\")\n1\n"),
+    ("echo $((1+))", "-bash: 1+: syntax error: operand expected (error token is \"+\")\n"),
+])
+def test_counts_like_bash(root, line, expected):
+    assert root.type(line) == expected
+
+
+# ---------- $1, $#, set --, shift ----------
+@pytest.mark.parametrize("line, expected", [
+    ("set -- a b c; echo $# $2 \"$@\"; shift; echo $1 $#", "3 b a b c\nb 2\n"),
+    ("echo \"[$1]\" $# $0", "[] 0 -bash\n"),
+    ("sh -c 'echo $0 $1 $#' zero one", "zero one 1\n"),
+    ("printf 'echo $0 $2\\n' > s.sh; bash s.sh a b", "s.sh b\n"),
+    ("set -e; echo $#", "0\n"),
+])
+def test_positional_parameters(root, line, expected):
+    assert root.type(line) == expected
+
+
+def test_a_child_shell_cannot_change_ours(root):
+    assert root.type("bash -c 'cd /tmp; export Z=1; exit 4'; echo $? $Z; pwd") == "4\n/root\n"
+    assert not root.shell.finished
+
+
+# ---------- functions ----------
+@pytest.mark.parametrize("line, expected", [
+    ('greet() { echo "hi $1"; }; greet bob; greet', "hi bob\nhi \n"),  # bash keeps the space
+    ("function two { echo $#; }; two a b; function three() { echo 3; }; three", "2\n3\n"),
+    ("set -- out; f() { echo $1; }; f in; echo $1", "in\nout\n"),
+    ("echo '}'; f() { echo '{ }'; }; f", "}\n{ }\n"),
+    ("(g() { echo x; }); g", "-bash: g: command not found\n"),
+    ("f() { f; }; f; echo ok", "ok\n"),
+])
+def test_functions(root, line, expected):
+    assert root.type(line) == expected
+
+
+def test_functions_live_until_the_session_ends(root):
+    assert root.type("hello() { echo hello; }", "hello") == "hello\n"

@@ -4,15 +4,22 @@ Nothing is executed here. This file only cuts text into pieces."""
 
 import re
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
+
+from .arithmetic import ArithmeticFailure, Budget, evaluate
 
 OPERATORS = ("&&", "||", ";", "|", "&", "\n")
 
 _REDIRECT = re.compile(r"(?:(?<!\S)(\d)|(&))?(>>|>)\s*(&\d|[^\s;|&<>]+)")
 _INPUT = re.compile(r"(?<!<)<\s*([^\s;|&<>(]+)")
-_VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+|\?|\$))")
+# $HOME ${HOME} $1 $# $? $$ $@ $*   ($12 is $1 and then "2", as in bash)
+_VARIABLE = re.compile(r"\$(?:\{(\w+|[#?$@*])\}|([A-Za-z_]\w*|\d|[?$#@*]))")
 # a piece never runs past the next separator: otherwise 4000 empty lines take 16 million steps (ReDoS)
 _SCRIPT = re.compile(r"(?:^|[;&|\n])[^\S\n]*(?:(?:for|while|until|if|case|function)\s|\{|[^\s;&|]*__\s*\{)")
+# name() {   name () {   function name {   function name() {   only where a command may start
+_FUNCTION = re.compile(r"(?:^|(?<=[;&|\n]))[^\S\n]*(?:function[^\S\n]+(?P<keyword>[A-Za-z_][\w.-]*)"
+                       r"(?:[^\S\n]*\([^\S\n]*\))?|(?P<name>[A-Za-z_][\w.-]*)[^\S\n]*\([^\S\n]*\))\s*\{(?=\s)")
 
 
 class BashSyntaxError(Exception):
@@ -45,8 +52,10 @@ def _closing(text: str, i: int) -> int:
 
 
 def _block_at(text: str, i: int, quote: str) -> tuple[str, int]:
-    """If $(...), `...` or (...) starts at i, returns its mark and its last index."""
-    if text.startswith("$(", i) and not text.startswith("$((", i):
+    """If $((...)), $(...), `...` or (...) starts at i, returns its mark and its last index."""
+    if text.startswith("$((", i):
+        return "=", _closing(text, i + 1)
+    if text.startswith("$(", i):
         return "[" if quote else "(", _closing(text, i + 1)
     if text[i] == "`":
         return "[" if quote else "(", text.find("`", i + 1)
@@ -60,7 +69,8 @@ def quote_map(text: str) -> str:
 
     a space    not quoted                     \\   escaped
     ' or "     inside quotes                  ( )  $(...) not quoted
-    { )        a group (...)                  [ )  $(...) inside double quotes"""
+    { )        a group (...)                  [ )  $(...) inside double quotes
+    = )        arithmetic $((...)), quoted or not"""
     marks: list[str] = []
     quote, i = "", 0
     may_have_blocks = True
@@ -168,7 +178,7 @@ def take_input(command: str) -> tuple[str, str]:
     return command, ""
 
 
-def expand_variables(command: str, env: dict[str, str]) -> str:
+def expand_variables(command: str, env: Mapping[str, str]) -> str:
     """Example: echo $HOME  ->  echo /root"""
     marks = quote_map(command)
 
@@ -176,6 +186,55 @@ def expand_variables(command: str, env: dict[str, str]) -> str:
         return env.get(m[1] or m[2], "") if marks[m.start()] in ' "' else m[0]
 
     return _VARIABLE.sub(value, command)
+
+
+def expand_arithmetic(command: str, env: Mapping[str, str]) -> str:
+    """Example: echo $((2+3))  ->  echo 5. A wrong sum raises BashSyntaxError with the words bash uses."""
+    marks = quote_map(command)
+    result, last = "", 0
+    budget = Budget()  # one for the whole command, so a thousand sums cannot do a thousand times more work
+    for m in re.finditer(r"=\)+", marks):
+        expression = _VARIABLE.sub(lambda v: env.get(v[1] or v[2], ""), command[m.start() + 3:m.end() - 2])
+        try:
+            value = evaluate(expression, env, budget)
+        except ArithmeticFailure as exc:
+            token = expression[exc.position:]
+            raise BashSyntaxError(f'{expression}: {exc.reason} (error token is "{token}")') from None
+        result += command[last:m.start()] + str(value)
+        last = m.end()
+    return result + command[last:]
+
+
+def _closing_brace(text: str, marks: str, start: int) -> int:
+    """Index of the "}" that closes the "{" at start, or -1. Quoted braces do not count."""
+    depth = 0
+    for n in range(start, len(text)):
+        if marks[n] == " ":
+            depth += {"{": 1, "}": -1}.get(text[n], 0)
+            if depth == 0:
+                return n
+    return -1
+
+
+def take_functions(line: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Example: f() { id; }; f  ->  (":; f", (("f", "id;"),))
+
+    Every definition becomes ":", a command that does nothing, so the rest of the line stays valid.
+    Simplified: bash learns a function when it reaches it, here the whole line learns it at once."""
+    marks = quote_map(line)
+    kept, found, last = "", (), 0
+    for m in _FUNCTION.finditer(line):
+        begin = m.start() + len(m[0]) - len(m[0].lstrip(" \t\r\f\v"))
+        brace = m.end() - 1
+        if begin < last or marks[begin] != " " or marks[brace] != " ":
+            continue  # inside a body we already took, or inside quotes
+        end = _closing_brace(line, marks, brace)
+        if end < 0:
+            continue  # never closed: is_script() treats the line as a program
+        found += ((m["keyword"] or m["name"], line[brace + 1:end].strip()),)
+        kept += line[last:begin] + ":"
+        last = end + 1
+    return kept + line[last:], found
 
 
 def to_words(command: str) -> list[str]:

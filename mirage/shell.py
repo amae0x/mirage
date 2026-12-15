@@ -5,6 +5,7 @@ Nothing is ever executed. If the LLM is switched on, it invents answers for comm
 
 import asyncio
 import posixpath
+import random
 import re
 import shlex
 from collections.abc import Callable
@@ -16,9 +17,9 @@ from .commands import COMMANDS, PROGRAMS, Call, FileError, State
 from .commands.system import environment
 from .config import Config
 from .disk import build_disk
-from .machine import GATEWAY, UPTIME_AT_START
-from .parser import (BashSyntaxError, Redirect, Step, expand_variables, find_blocks, is_script, quote_map, split_line,
-                     take_input, take_redirects, to_words)
+from .machine import GATEWAY, SHELL_PID, UPTIME_AT_START
+from .parser import (BashSyntaxError, Redirect, Step, expand_arithmetic, expand_variables, find_blocks, is_script,
+                     quote_map, split_line, take_functions, take_input, take_redirects, to_words)
 from .persona import SYSTEM_PROMPT
 from .session_log import EventLog
 from .vfs import MAX_FILE_CHARS
@@ -30,6 +31,7 @@ MAX_DEPTH = 6
 MAX_DELAY = 5.0
 MAX_GLOBS = 5
 MAX_EXPANDED = 16_000  # characters in one command after $A and $(...) are opened
+MAX_FUNCTIONS = 50  # per session; a body is one line at most, so this keeps memory small
 
 SHELLS = ("bash", "sh", "dash")
 WRAPPERS = ("nohup", "exec", "command", "busybox", "time", "eval")
@@ -57,6 +59,27 @@ class Output:
         return "".join(text for name, text in self.chunks if name == stream)
 
 
+class _Pids:
+    """One machine has one pid counter: every new process gets a higher number than the one before.
+    A bot that sees the same $$ in two new shells knows it is talking to a honeypot."""
+
+    PID_MAX = 4_194_304  # Ubuntu's kernel.pid_max; after it Linux starts again from the bottom
+
+    def __init__(self, last: int):
+        self._last = last
+        self._random = random.Random()
+
+    def new(self, most: int = 3) -> int:
+        """most: how many other processes may have started in between."""
+        self._last += self._random.randint(1, most)
+        if self._last >= self.PID_MAX:
+            self._last = 1000 + self._random.randint(1, most)
+        return self._last
+
+
+_PIDS = _Pids(SHELL_PID)
+
+
 def _home_of(user: str) -> str:
     return "/root" if user == "root" else f"/home/{user}"
 
@@ -75,8 +98,10 @@ class FakeShell:
         self.clock = clock
         user = user if _USER_NAME.fullmatch(user or "") else "root"
         home, now = _home_of(user), clock()
+        pid = _PIDS.new(most=40)  # cron and other sessions start processes between two logins
         self.state = State(user=user, home=home, hostname=cfg.hostname, cwd=home, now=now, client_ip=client_ip,
-                           booted=_STARTED - UPTIME_AT_START, fs=build_disk(cfg.hostname, user, home, now, PROGRAMS))
+                           booted=_STARTED - UPTIME_AT_START, fs=build_disk(cfg.hostname, user, home, now, PROGRAMS),
+                           arg0="-bash" if interactive else "bash", shells=((pid, "bash"),), last_pid=pid)
         self.commands_run = 0
         self.last_code = 0
         self._transcript: Chunks = ()  # (line, output), the LLM sees the end of it
@@ -125,6 +150,10 @@ class FakeShell:
         self._chars_left -= len(line)
         if self._chars_left < 0:
             return Output()
+        line, functions = take_functions(line)
+        if functions:
+            learned = {**self.state.functions, **dict(functions)}
+            self.state = replace(self.state, functions=dict(list(learned.items())[-MAX_FUNCTIONS:]))
         if is_script(line):
             return await self._improvise("script", line, is_known=True)
         try:
@@ -163,8 +192,12 @@ class FakeShell:
         return Output(errors + output.chunks, output.code)
 
     async def _run_command(self, text: str, stdin: str, to_screen: bool, depth: int, typed: str) -> Output:
-        variables = {**environment(self.state), "?": str(self.last_code), "$": "48213"}
+        variables = {**environment(self.state), **self._specials()}
         text, errors = await self._substitute(text, depth)
+        try:
+            text = expand_arithmetic(text, variables)
+        except BashSyntaxError as exc:  # bash does not run the command, $? becomes 1
+            return Output(errors + self._error(str(exc), 1).chunks, 1)
         text, redirects = take_redirects(expand_variables(text, variables)[:MAX_EXPANDED])
         text, input_file = take_input(text)
         group = find_blocks(text, "{")[:1] if text.startswith("(") else []
@@ -186,6 +219,12 @@ class FakeShell:
                   else await self._launch(words, stdin, to_screen, depth, typed))
         output = self._send(output, places) if redirects else output
         return Output(errors + output.chunks, output.code)
+
+    def _specials(self) -> dict[str, str]:
+        """$? $$ $0 $# $@ $* $1 $2 ..."""
+        args = self.state.args
+        return {"?": str(self.last_code), "$": str(self.state.pid), "0": self.state.arg0, "#": str(len(args)),
+                "@": " ".join(args), "*": " ".join(args), **{str(n): arg for n, arg in enumerate(args, 1)}}
 
     async def _substitute(self, text: str, depth: int) -> tuple[str, Chunks]:
         """echo $(id -u)  ->  echo 0"""
@@ -249,9 +288,11 @@ class FakeShell:
         if split == len(words):  # nothing but A=1 B=2
             return (await self._answer("export", words, "", False) if words else None) or Output()
         path, *args = words[split:]
+        if path in self.state.functions:
+            return await self._with_args(self.state.functions[path], tuple(args), stdin, to_screen, depth)
         name = self._program(path)
         if name is None:
-            return await self._run_file(path, stdin, to_screen, depth)
+            return await self._run_file(path, args, stdin, to_screen, depth)
         if name in PROGRAMS and self.state.fs.get(f"/usr/bin/{name}") is None:  # somebody deleted it
             return self._error(f"{name}: command not found", NOT_FOUND)
         if name in WRAPPERS:
@@ -282,6 +323,7 @@ class FakeShell:
         command = COMMANDS.get(name)
         if command is None:
             return None
+        self.state = replace(self.state, last_pid=_PIDS.new())  # every command is a new process, ps shows its pid
         try:
             result = command(self.state, Call(name, tuple(args), stdin, to_screen))
         except Exception as exc:  # a bug in one command must not show the attacker that this is Python
@@ -305,8 +347,8 @@ class FakeShell:
         self._sources.add("builtin")
         return await self._run_line(text, stdin, to_screen, depth + 1) if depth < MAX_DEPTH else Output(code=NOT_ALLOWED)
 
-    async def _run_file(self, path: str, stdin: str, to_screen: bool, depth: int) -> Output:
-        """./x.sh  A "downloaded" file is empty inside, so it silently does nothing."""
+    async def _run_file(self, path: str, args: list[str], stdin: str, to_screen: bool, depth: int) -> Output:
+        """./x.sh a b  A "downloaded" file is empty inside, so it silently does nothing."""
         try:
             node = self.state.find(path)
         except FileError as exc:
@@ -315,13 +357,16 @@ class FakeShell:
             return self._error(f"{path}: Is a directory", NOT_ALLOWED)
         if "x" not in node.mode:
             return self._error(f"{path}: Permission denied", NOT_ALLOWED)
-        return await self._nested(node.text, stdin, to_screen, depth)
+        return await self._child_shell(posixpath.basename(path), node.text, path, args, stdin, to_screen, depth)
 
     async def _start_shell(self, name: str, args: list[str], stdin: str, to_screen: bool, depth: int) -> Output:
-        """bash -c "..." or bash x.sh or ... | bash"""
+        """bash -c "..." a b, bash x.sh a b and ... | bash start a new shell; source x.sh runs in ours."""
+        is_new = name in SHELLS
         for n, arg in enumerate(args):
             if arg.startswith("-") and not arg.startswith("--") and "c" in arg:
-                return await self._nested(" ".join(args[n + 1:n + 2]), stdin, to_screen, depth)
+                extra = args[n + 2:]  # sh -c 'echo $0 $1' zero one
+                text = " ".join(args[n + 1:n + 2])
+                return await self._child_shell(name, text, (extra or [name])[0], extra[1:], stdin, to_screen, depth)
             if arg.startswith("-"):
                 continue
             try:
@@ -329,8 +374,31 @@ class FakeShell:
                 text = "" if node.fake_size is not None else self.state.read(arg)
             except FileError as exc:
                 return Output((("err", f"{name}: {arg}: {exc}\n"),), NOT_FOUND)
-            return await self._nested(text, stdin, to_screen, depth)
+            if is_new:
+                return await self._child_shell(name, text, arg, args[n + 1:], stdin, to_screen, depth)
+            rest = tuple(args[n + 1:])
+            return await (self._with_args(text, rest, stdin, to_screen, depth) if rest
+                          else self._nested(text, stdin, to_screen, depth))
+        if is_new:
+            return await self._child_shell(name, stdin, name, [], "", to_screen, depth)
         return await self._nested(stdin, "", to_screen, depth)
+
+    async def _child_shell(self, name: str, text: str, arg0: str, args: list[str], stdin: str, to_screen: bool,
+                           depth: int) -> Output:
+        """A new process with its own $$, $0 and $1. Like a subshell, it cannot change our cd, variables or exit."""
+        before = self.state
+        self.state = replace(before, shells=(*before.shells, (_PIDS.new(), name[:15])), arg0=arg0, args=tuple(args))
+        output = await self._nested(text, stdin, to_screen, depth)
+        self.state = replace(before, fs=self.state.fs)
+        return output
+
+    async def _with_args(self, text: str, args: tuple[str, ...], stdin: str, to_screen: bool, depth: int) -> Output:
+        """A function call or `source x.sh a b`: runs in our shell, only $1 $2 ... are its own."""
+        before = self.state.args
+        self.state = replace(self.state, args=args)
+        output = await self._nested(text, stdin, to_screen, depth)
+        self.state = replace(self.state, args=before)
+        return output
 
     async def _sudo(self, args: list[str], stdin: str, to_screen: bool, depth: int, typed: str) -> Output:
         """We let everybody use sudo: the more they do, the more we learn."""
