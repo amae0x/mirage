@@ -47,7 +47,7 @@ class Config:
     max_sessions: int = 50
     max_commands_per_session: int = 200
     idle_timeout: float = field(default_factory=lambda: float(_env("MIRAGE_IDLE_TIMEOUT", "300")))
-    max_command_length: int = 4096
+    max_command_length: int = 65_536  # bots send whole scripts in one line: 4096 cut a real one in half
     max_output_chars: int = 20_000
     max_logged_chars: int = 4000  # of each answer
     max_log_bytes: int = 200_000_000  # per day, so that nobody can fill our real disk

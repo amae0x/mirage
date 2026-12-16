@@ -94,15 +94,25 @@ def test_crontab_remembers_the_job(root):
 @pytest.mark.parametrize("line, expected", [
     ("cat /proc/cpuinfo | grep name | wc -l", "4\n"),
     ("grep -c ^root: /etc/passwd", "1\n"),
-    ("grep -E '(admin|deploy)' /etc/passwd | cut -d: -f1,3", "admin:1000\ndeploy:1001\n"),
+    ("grep -E '(/home/admin|/home/deploy)' /etc/passwd | cut -d: -f1,3", "admin:1000\ndeploy:1001\n"),
     ("grep 'ad.*bash$' /etc/passwd | cut -d: -f1", "admin\n"),
     ("grep -v nologin /etc/passwd | grep -vc false", "4\n"),
     ("ps aux | grep '[m]ysqld' | awk '{print $2}'", "934\n"),
     ("head -1 /etc/passwd", "root:x:0:0:root:/root:/bin/bash\n"),
-    ("tail -n +15 /etc/passwd | awk -F: '{print $1, $NF}'", "deploy /bin/bash\n"),
+    ("tail -n +36 /etc/passwd | awk -F: '{print $1, $NF}'", "deploy /bin/bash\n"),
     ("printf 'b\\na\\nb\\n' | sort | uniq -c", "      1 a\n      2 b\n"),
     ("printf '10\\n9\\n' | sort -n", "9\n10\n"),
     ("df -h | head -n 3 | awk 'FNR == 3 {print $2;}'", "78G\n"),
+    # + * ? as bots write them (ls /proc | grep -E '^[0-9]+$' counts the processes)
+    ("echo 12 | grep -E '^[0-9]+$'", "12\n"),
+    ("printf 'a1\\n22\\nb\\n' | grep -cE '^[[:digit:]]+$'", "1\n"),
+    ("printf 'color\\ncolour\\ncolouur\\n' | grep -E '^colou?r$'", "color\ncolour\n"),
+    ("printf 'ab\\naab\\nb\\na+b\\n' | grep 'a\\+b'", "ab\naab\n"),
+    ("printf 'a+b\\nab\\n' | grep -F 'a+b'", "a+b\n"),
+    ("printf 'x1\\nxy\\n' | grep -vE 'x[^0-9]*$'", "x1\n"),
+    ("printf 'h1\\nh2\\na\\nb\\n' | awk 'NR>2 {c++} END {print c+0}'", "2\n"),
+    ("printf 'a\\nb\\n' | awk 'END { print NR }'", "2\n"),
+    ("printf 'a\\n' | awk 'NR>5 {n++} END {print n}'", "\n"),
 ])
 def test_text_tools(root, line, expected):
     assert root.type(line) == expected

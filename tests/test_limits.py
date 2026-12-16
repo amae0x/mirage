@@ -1,6 +1,7 @@
 """The attacker controls every character. Nothing they type may hang, crash or fill the honeypot."""
 
 import random
+import sys
 import time
 
 import pytest
@@ -10,7 +11,15 @@ from mirage.session_log import EventLog
 from mirage.shell import MAX_STEPS
 from mirage.vfs import MAX_DISK_CHARS, MAX_FILES
 
-MAX_SECONDS = 1.5
+MAX_SECONDS = 1.5  # one line on the real server
+
+
+def _seconds_allowed() -> float:
+    """Coverage watches every Python line and makes our code 3-4 times slower (Python 3.11 in CI);
+    the server never runs under it. A hang takes seconds or hours, so it is caught either way."""
+    monitoring = getattr(sys, "monitoring", None)
+    is_measured = sys.gettrace() is not None or bool(monitoring and monitoring.get_tool(monitoring.COVERAGE_ID))
+    return MAX_SECONDS * (4 if is_measured else 1)
 
 
 @pytest.mark.parametrize("lines", [
@@ -44,12 +53,33 @@ MAX_SECONDS = 1.5
     # every name doubles the work: 2**40 steps without a budget
     ["export " + " ".join(f"V{n}=V{n + 1}+V{n + 1}" for n in range(40)) + " V40=1", "echo $((V0))"],
     ["export A=" + "1+" * 2000 + "1", "echo $((" + "$A+" * 900 + "0))"],
+    # a regex engine with backtracking needs years for this; grep must stay linear
+    ["printf '" + "a" * 4000 + "\\n' > /tmp/a", "grep -cE '" + "a*" * 40 + "b' /tmp/a /tmp/a /tmp/a"],
+    # found by review on 2026-12-16: the same tree many times, and one big file read two thousand times
+    ["find " + "/ " * 1500 + "-xdev | wc -l", "grep -r zzz " + "/ " * 1000, "ls -l /usr/share/doc/* /*/*/* | wc -l"],
+    ["printf '%064000d' 0 > a", "cat a a a a a a a a > b", "grep -cE 'ro+t' " + "b " * 1900,
+     "for i in 1 2 3 4 5 6 7 8 9 10; do cat " + "b " * 300 + "; done | wc -c"],
+    # every level of { if while f() is one Python call deeper: a pile of them must not reach Python's limit
+    ["{ " * 200 + "id" + "; }" * 200, "if :; then " * 200 + "id" + "; fi" * 200, "f(){ " * 300 + "id",
+     "[ " + "! " * 1400 + "a ]", "[[ " + "! " * 1300 + "a ]]"],
+    # bash would print a billion zeros, and the format once for every argument
+    ["printf '%0999999999d' 1", "printf '%10000s' " + "a " * 1900, "printf '%.999999f' 1", "x=$(printf '%9999s' a)",
+     "printf '%d' " + "9" * 5000],
+    # found by the second review: one sed ran 3.6 s and took 2 GB, because the shell checks its time only
+    # between commands; now every sed has a budget of its own
+    ["printf '%010000d' 0 | sed 's/0/a\\n/g' > b", "sed -n '" + "p;" * 5400 + "' b | wc -c",
+     "sed -n '" + "=;" * 5000 + "' b | wc -c", "sed -n '" + "/[a-z]*[a-z]*y$/p;" * 800 + "' b | wc -c",
+     "sed '" + "y/a/b/;y/b/a/;" * 1000 + "' b | wc -c"],
+    ["printf '%064000d' 0 > a", "sed 's/0/" + "&" * 28 + "/g; s/0/" + "&" * 28 + "/g; s/0/" + "&" * 28 + "/g' a | wc -c",
+     "sed 's/0/" + "&" * 7000 + "/g' a | wc -c", "sed '" + "s/b*c*/z/g;" * 5 + "' a | wc -c",
+     "for i in 1 2 3 4 5 6 7 8 9 10; do sed -i 's/0/&&&&&&&&&&/g; s/0/&&&&&&&&&&/g' a; done"],
 ])
 def test_one_line_cannot_hang_the_server(root, lines):
     start = time.monotonic()
     root.type(*lines)
-    assert time.monotonic() - start < MAX_SECONDS
+    assert time.monotonic() - start < _seconds_allowed()
     assert not root.events("bug")
+    root.shell.cancel()  # Ctrl+C, if bash is still waiting for the end of an open $( or `
     assert root.type("id -u") == "0\n"
 
 
@@ -59,12 +89,16 @@ def test_self_copying_script_stops_after_the_step_limit(root):
 
 
 def test_files_cannot_fill_our_memory(root):
+    start = root.shell.state.fs.nodes()  # the disk a session gets is big; the limit is on what it adds
+
+    def chars(nodes):
+        return sum(len(node.text) for node in nodes.values())
+
     root.type("cat /etc/passwd /etc/passwd > a", *["cat a a a a > b; cat b b b b > a"] * 10)
     assert "No space left" in root.type(*[f"cp a c{n}" for n in range(40)])
-    nodes = root.shell.state.fs._nodes
-    assert sum(len(node.text) for node in nodes.values()) <= MAX_DISK_CHARS
+    assert chars(root.shell.state.fs.nodes()) - chars(start) <= MAX_DISK_CHARS
     root.type(*["touch " + " ".join(f"x{n}_{k}" for k in range(400)) for n in range(5)])
-    assert len(root.shell.state.fs._nodes) <= MAX_FILES
+    assert len(root.shell.state.fs.nodes()) - len(start) <= MAX_FILES
 
 
 def test_screen_is_limited(root):

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from .. import machine
+from ..procfs import device_text
 from ..vfs import DiskFull, FakeFS, Node
 
 
@@ -80,6 +81,9 @@ class State:
     def read(self, text: str) -> str:
         if self.path(text) == "/dev/null":
             return ""
+        device = device_text(self.path(text))
+        if device is not None:
+            return device
         node = self.find(text)
         if node.is_dir:
             raise FileError("Is a directory")
@@ -158,6 +162,9 @@ def lines_of(text: str) -> list[str]:
     return text.removesuffix("\n").split("\n") if text else []
 
 
+MAX_INPUT_CHARS = 400_000  # what one command reads, and what goes through one pipe
+
+
 def join_lines(lines: list[str]) -> str:
     return "".join(f"{line}\n" for line in lines)
 
@@ -165,13 +172,18 @@ def join_lines(lines: list[str]) -> str:
 def read_inputs(state: State, call: Call, paths: list[str]) -> tuple[list[tuple[str, str]], str]:
     """For cat, head, grep...: reads the files, or stdin if none are named.
 
-    Returns [(name, text), ...] and the error messages."""
+    Returns [(name, text), ...] and the error messages. All texts together stay under MAX_INPUT_CHARS:
+    "cat a a a ..." with a big file two thousand times would otherwise mean minutes of work for grep or cut."""
     texts, errors = [], []
+    left = MAX_INPUT_CHARS
     for path in paths or ["-"]:
         try:
-            texts.append((path, call.stdin if path == "-" else state.read(path)))
+            text = (call.stdin if path == "-" else state.read(path))[:max(left, 0)]
         except FileError as exc:
             errors.append(f"{call.name}: {path}: {exc}")
+            continue
+        texts.append((path, text))
+        left -= len(text)
     return texts, join_lines(errors)
 
 

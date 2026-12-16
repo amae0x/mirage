@@ -1,6 +1,7 @@
 """Commands that describe the machine: uname, ps, free, df, w..."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -8,7 +9,9 @@ from .. import machine
 from ..disk import last_admin_login
 from .base import Call, Command, Result, State, failed, human_size, join_lines, lines_of, options
 
-MAX_VALUE = 256  # for export A=...
+MAX_VALUE = 16_000  # one variable: x=$(cat /proc/cpuinfo) must keep the whole answer
+MAX_ENV_CHARS = 200_000  # all variables of a session together
+MAX_VARIABLES = 2000  # names; a loop that makes V1 ... V99999 stops here
 _UIDS = {"root": 0, "www-data": 33, "mysql": 113, "admin": 1000, "deploy": 1001}
 NEW_USER_UID = 1002
 
@@ -185,11 +188,24 @@ def env(state: State, call: Call) -> Result:
     return Result(join_lines([f"{name}={value}" for name, value in environment(state).items()]))
 
 
+def assign(env: Mapping[str, str], values: Mapping[str, str | None]) -> dict[str, str]:
+    """The variables after A=1 B=2. None removes one. Every value and all of them together stay small,
+    so an attacker cannot fill our memory with variables."""
+    room = MAX_ENV_CHARS - sum(len(value) for name, value in env.items() if name not in values)
+    kept = {name: value for name, value in env.items() if values.get(name, "") is not None}
+    for name, value in values.items():
+        if value is None or (name not in kept and len(kept) >= MAX_VARIABLES):
+            continue
+        kept[name] = value[:max(0, min(MAX_VALUE, room))]
+        room -= len(kept[name])
+    return kept
+
+
 def export(state: State, call: Call) -> Result:
     if not call.args or call.args == ("-p",):
         return Result(join_lines([f'declare -x {name}="{value}"' for name, value in sorted(environment(state).items())]))
     found = (re.fullmatch(r"(\w{1,64})=(.*)", arg, re.DOTALL) for arg in call.args)
-    return Result(state=replace(state, env={**state.env, **{m[1]: m[2][:MAX_VALUE] for m in found if m}}))
+    return Result(state=replace(state, env=assign(state.env, {m[1]: m[2] for m in found if m})))
 
 
 def unset(state: State, call: Call) -> Result:
@@ -261,8 +277,9 @@ def shift(state: State, call: Call) -> Result:
 # part of bash itself, so they have no file in /usr/bin
 BUILTINS: dict[str, Command] = {
     "export": export, "unset": unset, "history": history, "exit": leave, "logout": leave, "set": set_options,
-    "shift": shift,
-    **{name: _silent for name in ("alias", "unalias", "ulimit", "umask", "disown", "wait", "shopt", ":")},
+    "shift": shift, "getopts": _false,  # getopts: "no options left", so while getopts ... ends at once
+    **{name: _silent for name in ("alias", "unalias", "ulimit", "umask", "disown", "wait", "shopt", ":", "trap",
+                                  "hash")},
 }
 
 COMMANDS: dict[str, Command] = {

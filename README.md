@@ -42,7 +42,7 @@ attacker ──SSH──▶ server.py      lets a login in after a few tries (au
                      │
                   shell.py       joins commands like bash: | && || ; > 2>&1 $(...)
                      ├─ parser.py     cuts the line into commands
-                     ├─ commands/     86 commands answered by our own code
+                     ├─ commands/     92 commands answered by our own code
                      ├─ vfs.py        the fake disk, in memory, a new copy for every session
                      └─ llm.py        optional: a local model answers unknown commands
                      │
@@ -80,9 +80,10 @@ The attacker controls every character we read, so the honeypot is a target too.
 |---|---|
 | Use it as a proxy to attack others | port forwarding, sftp, scp and agent forwarding are refused |
 | Make it download malware or ask a hostile DNS server | `wget`, `curl` and `ping` never touch the network |
-| Freeze it with a regular expression (ReDoS) | `grep` patterns never reach Python's `re`, see `_line_test` in `commands/text.py`; our own patterns are tested with hostile lines |
-| Freeze it with a script that starts itself, or a long script started many times | 200 steps, 6 levels and 40,000 characters of script per line |
-| Fill the memory or the real disk | limits for files, sessions, output and the daily log |
+| Freeze it with a regular expression (ReDoS) | `grep`, `sed` and `[[ =~ ]]` patterns never reach Python's `re`: an automaton follows every place of the pattern at once, with a step budget (`commands/text.py`); our own patterns are tested with hostile lines |
+| Freeze it with a script that starts itself, or a long script started many times | 1000 steps, 6 levels, 40 nested blocks, 400,000 characters of script and 1 second of our time per line |
+| Make one command do a lot (`find / / / ...`, `cat a a a ...`, `printf '%0999999999d'`, `sed 'p;p;p;...'`) | a command reads at most 400,000 characters, visits at most 20,000 paths and prints at most 400,000; one `sed` stops itself after 0.25 seconds |
+| Fill the memory or the real disk | limits for files, variables, sessions, output and the daily log; a session's disk shares the big start disk and keeps only its changes |
 | Attack the person who reads the log | `replay.py` prints escape codes as text; the dashboard escapes HTML, has no JavaScript and forbids the browser to run any |
 | Break the log with a U+2028 character, which Python's `splitlines()` takes for a line end | the log is cut only at `\n` |
 | Spot it with `busybox MIRAI` | answers `MIRAI: applet not found`, as a real busybox does |
@@ -101,6 +102,21 @@ checks. Mirage failed four of them and the bot left without running anything els
 | any password | one password works | every password worked | 2-5 tries fail first, then one works and stays the only one |
 
 All 13 lines from the log now get the same answers as from real bash; the test is in `tests/test_shell.py`.
+
+### The second wave (16 December)
+
+Two days later that bot passed all 13 checks and went on to a second stage, and two other bots came.
+They send errors to `/dev/null`, so the logs looked fine. The problems showed only when the logged commands
+were run again and every answer was compared with real bash:
+
+| What happened | Why | Now |
+|---|---|---|
+| A 1,100-character check ended in `syntax error: unexpected end of file` | the SSH library cuts typed lines at 1,024 characters by default | lines of up to 64 KB (`max_line_length` in `server.py`) |
+| A bot counted files (`find / -maxdepth 4 -type f \| wc -l`), processes in `/proc`, connections in `/proc/net/tcp` | the fake disk had 151 files and `/proc` was empty | a disk built from the real Ubuntu 22.04 file lists (`packages.py`, `ubuntu_files.py`) and a `/proc` that agrees with `ps`, `ss` and `uptime` (`procfs.py`) |
+| `grep -E '^[0-9]+$'` found nothing | the safe matcher knew only `.*` | `+ * ?` and `[[:digit:]]` on an automaton that stays linear in time |
+| `[ -d /tmp ]` gave `command not found` | `test`, `[`, `[[`, `local` and `let` were never written | `commands/conditions.py`, answers checked against bash 5.1 |
+| A bot that collects the CPU model and GPU (what miners do first) got empty answers | `sed` and `tr` printed nothing, `printf` knew only `%s` and `%d` | `commands/editors.py` and `commands/formatting.py`, checked against GNU sed, tr and bash |
+| Its next script stopped in the middle | our own limit cut a command at 4,096 characters | 64 KB, with every budget measured on 64 KB attack lines |
 
 ## Running it in the cloud
 
@@ -142,8 +158,9 @@ They include real SSH connections, 3000 random command lines, and attempts to ha
 
 ## Known limits
 
-- Loops, conditions and `<<EOF` are logged but not understood: they print nothing.
-- A function is known from the start of the line that defines it, not from the point where bash would learn it.
+- Here-documents (`<<EOF`, `<<<`) and arrays are not understood yet.
+- `sed` knows `s`, `y`, `d`, `p`, `q`, `=`, `|` and line ranges; with `\1`, a repeated group or the hold space it prints nothing.
+- `/proc` does not change during a session, and device files look like ordinary files.
 - Interactive programs (`vim`, `top`, `mysql`) do not open.
 - A "downloaded" file has a size but no contents, so reading it gives `Input/output error`.
 

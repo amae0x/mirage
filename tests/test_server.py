@@ -64,6 +64,17 @@ def test_interactive_session(cfg):
     assert "root@prod-db-01:/tmp# " in screen and screen.rstrip().endswith("logout")
 
 
+def test_long_lines_reach_the_shell_whole(cfg):
+    """Bots type scripts of 1-2 KB into the terminal. asyncssh used to cut every line at 1024 characters."""
+    async def scenario(connect):
+        async with connect() as conn:
+            line = "echo " + "x" * 2500 + "_end"
+            return (await conn.run(input=line + "\nexit\n", term_type="xterm")).stdout
+
+    screen = attack(cfg, scenario)[0]
+    assert "\n" + "x" * 2500 + "_end\r\n" in screen
+
+
 def test_no_prompt_without_a_terminal(cfg):
     async def scenario(connect):
         async with connect() as conn:

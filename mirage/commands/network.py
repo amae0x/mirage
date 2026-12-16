@@ -183,11 +183,10 @@ def ip(state: State, call: Call) -> Result | None:
 
 def ss(state: State, call: Call) -> Result:
     flags, _ = options(call.args)
-    rows = [("LISTEN", "0", "151", "127.0.0.1:3306", "0.0.0.0:*", "mysqld", 934),
-            ("LISTEN", "0", "511", "0.0.0.0:80", "0.0.0.0:*", "nginx", 802),
-            ("LISTEN", "0", "128", "0.0.0.0:22", "0.0.0.0:*", "sshd", 761)]
+    rows = [("LISTEN", "0", str(s.backlog), f"{s.ip}:{s.port}", "0.0.0.0:*", s.name, s.pid) for s in machine.LISTENERS]
     if "l" not in flags:
-        own = ("ESTAB", "0", "0", f"{machine.IP}:22", f"{state.client_ip}:51844", "sshd", 48190)
+        sshd_pid = state.shells[0][0] - machine.SSHD_BEFORE_SHELL
+        own = ("ESTAB", "0", "0", f"{machine.IP}:22", f"{state.client_ip}:{machine.CLIENT_PORT}", "sshd", sshd_pid)
         rows = [*rows, own] if "a" in flags else [own]
     show_process = "p" in flags and state.is_root
     lines = ["State   Recv-Q  Send-Q     Local Address:Port      Peer Address:Port  " + ("Process" if "p" in flags else "")]

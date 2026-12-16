@@ -61,7 +61,9 @@ async def _talk(process: asyncssh.SSHServerProcess, shell: FakeShell, cfg: Confi
         process.stdout.write(shell.prompt() if shell.interactive else "")
         try:
             line = await asyncio.wait_for(process.stdin.readline(), cfg.idle_timeout)
-        except (asyncssh.TerminalSizeChanged, asyncssh.BreakReceived, asyncssh.SignalReceived):
+        except (asyncssh.TerminalSizeChanged, asyncssh.BreakReceived, asyncssh.SignalReceived) as exc:
+            if not isinstance(exc, asyncssh.TerminalSizeChanged):
+                shell.cancel()
             process.stdout.write("\n")
             continue
         except TimeoutError:
@@ -84,7 +86,7 @@ async def handle_process(process: asyncssh.SSHServerProcess, cfg: Config, log: E
         if process.subsystem:  # sftp and others: we have nothing to answer with
             log.write(session_id, "subsystem", name=process.subsystem)
         elif process.command:  # "ssh host 'command'": run one line and quit, bots do this a lot
-            process.stdout.write(await shell.run(process.command))
+            process.stdout.write(await shell.run(process.command, last=True))
         else:
             await _talk(process, shell, cfg)
     except (asyncssh.Error, ConnectionError, asyncio.IncompleteReadError):
@@ -120,6 +122,7 @@ async def listen(cfg: Config) -> asyncssh.SSHAcceptor:
         errors="backslashreplace",
         agent_forwarding=False,
         login_timeout=60,
+        max_line_length=cfg.max_command_length,  # asyncssh cuts at 1024: bots send longer scripts
         keepalive_interval=30,
     )
 

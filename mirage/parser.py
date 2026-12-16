@@ -1,37 +1,31 @@
-"""Splits a command line the way bash does:  cd /tmp && ls -la | head -3 > out.txt
+"""Cuts one command into pieces the way bash does: quotes, $(...), $VARIABLES, redirects, words.
 
-Nothing is executed here. This file only cuts text into pieces."""
+Whole programs (if, for, case...) are read by script.py. Nothing is executed here."""
 
+import fnmatch
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .arithmetic import ArithmeticFailure, Budget, evaluate
 
-OPERATORS = ("&&", "||", ";", "|", "&", "\n")
+MAX_TRIMMED = 256  # ${A#pattern} with a real pattern is slow on long values: longer ones stay as they are
 
 _REDIRECT = re.compile(r"(?:(?<!\S)(\d)|(&))?(>>|>)\s*(&\d|[^\s;|&<>]+)")
 _INPUT = re.compile(r"(?<!<)<\s*([^\s;|&<>(]+)")
-# $HOME ${HOME} $1 $# $? $$ $@ $*   ($12 is $1 and then "2", as in bash)
+# $HOME ${HOME} $1 $# $? $$ $@ $*   ($12 is $1 and then "2", as in bash). Used in $((...)).
 _VARIABLE = re.compile(r"\$(?:\{(\w+|[#?$@*])\}|([A-Za-z_]\w*|\d|[?$#@*]))")
-# a piece never runs past the next separator: otherwise 4000 empty lines take 16 million steps (ReDoS)
-_SCRIPT = re.compile(r"(?:^|[;&|\n])[^\S\n]*(?:(?:for|while|until|if|case|function)\s|\{|[^\s;&|]*__\s*\{)")
-# name() {   name () {   function name {   function name() {   only where a command may start
-_FUNCTION = re.compile(r"(?:^|(?<=[;&|\n]))[^\S\n]*(?:function[^\S\n]+(?P<keyword>[A-Za-z_][\w.-]*)"
-                       r"(?:[^\S\n]*\([^\S\n]*\))?|(?P<name>[A-Za-z_][\w.-]*)[^\S\n]*\([^\S\n]*\))\s*\{(?=\s)")
+# the same plus ${#A} ${A:-x} ${A:=x} ${A:+x} ${A#x} ${A##x} ${A%x} ${A%%x}
+_PARAMETER = re.compile(r"\$\{(?P<length>#)?(?P<braced>\w+|[#?$@*])(?:(?P<op>:?[-=+?]|##?|%%?)(?P<word>[^}]*))?\}"
+                        r"|\$(?P<plain>[A-Za-z_]\w*|\d|[?$#@*])")
+_ALL_ARGUMENTS = re.compile(r'"\$(?:@|\{@\})"')
+_ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*\+?=")
+_DECLARING = frozenset({"export", "local", "declare", "typeset", "readonly"})
 
 
 class BashSyntaxError(Exception):
     """The text is what bash would print after "bash: "."""
-
-
-@dataclass(frozen=True)
-class Step:
-    """One pipeline, e.g. "ls -la | head -3", and how it is joined to the previous one."""
-
-    joined_by: str  # "", ";", "&&" or "||"
-    commands: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -42,13 +36,37 @@ class Redirect:
 
 
 def _closing(text: str, i: int) -> int:
-    """Index of the ")" that closes the "(" at i, or -1."""
-    depth = 0
-    for n in range(i, len(text)):
-        depth += {"(": 1, ")": -1}.get(text[n], 0)
-        if depth == 0:
-            return n
+    """Index of the ")" that closes the "(" at i, or -1.
+
+    A ")" inside quotes or at the end of a case pattern does not count:  $(case $a in x) id;; esac)"""
+    depth, quote, cases, n = 0, "", [], i
+    while n < len(text):
+        ch = text[n]
+        if ch == "\\" and quote != "'":
+            n += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and not (cases and cases[-1] == depth):
+            depth -= 1
+            if depth == 0:
+                return n
+        elif ch in "ce" and text[n:n + 4] in ("case", "esac") and _is_word_at(text, n, 4):
+            if text[n] == "c":
+                cases.append(depth)
+            elif cases:
+                cases.pop()
+        n += 1
     return -1
+
+
+def _is_word_at(text: str, n: int, size: int) -> bool:
+    edges = " \t\n;&|()"
+    return (n == 0 or text[n - 1] in edges) and (n + size == len(text) or text[n + size] in edges)
 
 
 def _block_at(text: str, i: int, quote: str) -> tuple[str, int]:
@@ -71,6 +89,11 @@ def quote_map(text: str) -> str:
     ' or "     inside quotes                  ( )  $(...) not quoted
     { )        a group (...)                  [ )  $(...) inside double quotes
     = )        arithmetic $((...)), quoted or not"""
+    return scan(text)[0]
+
+
+def scan(text: str) -> tuple[str, bool]:
+    """quote_map() and whether a quote is still open at the end."""
     marks: list[str] = []
     quote, i = "", 0
     may_have_blocks = True
@@ -95,63 +118,13 @@ def quote_map(text: str) -> str:
         else:
             marks.append(" ")
         i += 1
-    return "".join(marks)
+    return "".join(marks), bool(quote)
 
 
 def find_blocks(text: str, kinds: str) -> list[tuple[int, int, str]]:
     """Example: find_blocks("echo $(id)", "([")  ->  [(5, 10, "id")]"""
     found = [(m.start(), m.end()) for m in re.finditer(r"[(\[{]\)+", quote_map(text)) if m[0][0] in kinds]
     return [(a, b, text[a + (2 if text[a] == "$" else 1):b - 1]) for a, b in found]
-
-
-def is_script(line: str) -> bool:
-    """Loops, conditions and functions are real programming. We do not try to understand them."""
-    plain = "".join(ch if mark == " " else "_" for ch, mark in zip(line, quote_map(line)))
-    is_unclosed = any(mark in ' "' and (ch in "`(" if mark == " " else ch == "`")
-                      for ch, mark in zip(line, quote_map(line)))
-    return is_unclosed or _SCRIPT.search(plain) is not None
-
-
-def _operator_at(line: str, i: int) -> str:
-    op = next((o for o in OPERATORS if line.startswith(o, i)), "")
-    is_part_of_redirect = op == "&" and (line[:i].endswith(">") or line.startswith(">", i + 1))
-    return "" if is_part_of_redirect else op
-
-
-def _without_comments(text: str) -> str:
-    marks = quote_map(text)
-    kept, start = "", 0
-    for i, ch in enumerate(text):
-        if i >= start and ch == "#" and marks[i] == " " and (i == 0 or text[i - 1].isspace()):
-            kept += text[start:i]
-            start = text.find("\n", i) if "\n" in text[i:] else len(text)
-    return kept + text[start:]
-
-
-def split_line(line: str) -> list[Step]:
-    """Example: cd /tmp && ls | head  ->  Step("", ("cd /tmp",)), Step("&&", ("ls", "head"))"""
-    line = _without_comments(line)
-    marks = quote_map(line)
-    steps: list[Step] = []
-    pipeline: tuple[str, ...] = ()
-    joined_by, start, i = "", 0, 0
-    while i < len(line):
-        op = _operator_at(line, i) if marks[i] == " " else ""
-        if not op:
-            i += 1
-            continue
-        text = line[start:i].strip()
-        if not text and op != "\n":
-            raise BashSyntaxError(f"syntax error near unexpected token `{op}'")
-        pipeline += (text,) if text else ()
-        if op != "|" and pipeline:
-            steps.append(Step(joined_by, pipeline))
-            joined_by, pipeline = (op if op in ("&&", "||") else ";"), ()
-        i += len(op)
-        start = i
-    text = line[start:].strip()
-    pipeline += (text,) if text else ()
-    return [*steps, Step(joined_by, pipeline)] if pipeline else steps
 
 
 def take_redirects(command: str) -> tuple[str, list[Redirect]]:
@@ -178,14 +151,109 @@ def take_input(command: str) -> tuple[str, str]:
     return command, ""
 
 
-def expand_variables(command: str, env: Mapping[str, str]) -> str:
-    """Example: echo $HOME  ->  echo /root"""
+def assignment_end(command: str, marks: str = "") -> int:
+    """Where the A=... words at the start end. Inside them bash does not cut values into words:
+
+    A=$(uname -a) B=$X ls   ->  the index after "B=$X".  Also after export, local, declare..."""
+    marks = marks or quote_map(command)
+    end, is_declaring, start = 0, False, None
+    for n, (ch, mark) in enumerate(zip(f"{command} ", f"{marks} ")):
+        is_edge = mark == " " and ch in " \t\n"
+        if start is None:
+            start = None if is_edge else n
+            continue
+        if not is_edge:
+            continue
+        word, start = command[start:n], None
+        if _ASSIGNMENT_WORD.match(word):
+            end = n
+        elif word in _DECLARING and not is_declaring:
+            is_declaring = True
+        elif not (is_declaring and word.startswith("-")):
+            break
+    return end
+
+
+def _trim(value: str, pattern: str, op: str) -> str:
+    """${A#x} ${A##x} cut the shortest or longest start that matches x, ${A%x} ${A%%x} the end."""
+    is_start, is_longest = op[0] == "#", len(op) == 2
+    literal = pattern.strip("*")
+    if not re.search(r"[*?\[\\]", literal):  # the usual forms: */  .*  *:  prefix
+        if pattern == literal:
+            return value.removeprefix(literal) if is_start else value.removesuffix(literal)
+        if is_start and pattern == f"*{literal}" and literal in value:
+            cut = value.rfind(literal) if is_longest else value.find(literal)
+            return value[cut + len(literal):]
+        if not is_start and pattern == f"{literal}*" and literal in value:
+            return value[:value.find(literal) if is_longest else value.rfind(literal)]
+    if len(value) > MAX_TRIMMED:
+        return value
+    sizes = range(len(value), -1, -1) if is_longest else range(len(value) + 1)
+    for size in sizes:
+        part = value[:size] if is_start else value[len(value) - size:]
+        if fnmatch.fnmatchcase(part, pattern):
+            return value[size:] if is_start else value[:len(value) - size]
+    return value
+
+
+def _parameter(m: re.Match[str], env: Mapping[str, str]) -> str:
+    name = m["braced"] or m["plain"]
+    value = env.get(name)
+    if m["length"]:
+        return str(len(value or ""))
+    op = m["op"] or ""
+    if not op:
+        return value or ""
+    word = _PARAMETER.sub(lambda inner: env.get(inner["braced"] or inner["plain"]) or "", m["word"])
+    if any(ch in word for ch in "'\""):  # ${A:-"two words"}
+        try:
+            word = " ".join(to_words(word))
+        except BashSyntaxError:
+            pass
+    is_missing = value is None or (op.startswith(":") and not value)
+    kind = op.lstrip(":")
+    if kind in ("-", "="):
+        return word if is_missing else value or ""
+    if kind == "+":
+        return "" if is_missing else word
+    if kind == "?":
+        return value or ""
+    return _trim(value or "", word, op)
+
+
+def _in_double_quotes(text: str) -> str:
+    return re.sub(r'([\\"$`])', r"\\\1", text)
+
+
+def expand_variables(command: str, env: Mapping[str, str], args: Sequence[str] | None = None) -> str:
+    """Example: echo $HOME  ->  echo /root
+
+    Like bash: "$A" stays one word, $A is cut into words, A=$B is never cut, "$@" gives one word per argument."""
+    if args is not None and "@" in command:
+        marks = quote_map(command)
+        command = _ALL_ARGUMENTS.sub(
+            lambda m: " ".join(map(shlex.quote, args)) if _is_whole_word(m, marks) else m[0], command)
     marks = quote_map(command)
+    assigning = assignment_end(command, marks)
 
     def value(m: re.Match[str]) -> str:
-        return env.get(m[1] or m[2], "") if marks[m.start()] in ' "' else m[0]
+        mark = marks[m.start()]
+        if mark not in ' "':
+            return m[0]
+        text = _parameter(m, env)
+        if mark == '"':
+            return _in_double_quotes(text)
+        if m.start() < assigning:
+            return shlex.quote(text) if text else ""
+        return " ".join(map(shlex.quote, text.split()))
 
-    return _VARIABLE.sub(value, command)
+    return _PARAMETER.sub(value, command)
+
+
+def _is_whole_word(m: re.Match[str], marks: str) -> bool:
+    """ "$@" with nothing glued to it: the opening quote stands where a word may start."""
+    before, after = marks[m.start() - 1:m.start()], marks[m.end():m.end() + 1]
+    return marks[m.start()] == '"' and before in ("", " ") and after in ("", " ")
 
 
 def expand_arithmetic(command: str, env: Mapping[str, str]) -> str:
@@ -203,38 +271,6 @@ def expand_arithmetic(command: str, env: Mapping[str, str]) -> str:
         result += command[last:m.start()] + str(value)
         last = m.end()
     return result + command[last:]
-
-
-def _closing_brace(text: str, marks: str, start: int) -> int:
-    """Index of the "}" that closes the "{" at start, or -1. Quoted braces do not count."""
-    depth = 0
-    for n in range(start, len(text)):
-        if marks[n] == " ":
-            depth += {"{": 1, "}": -1}.get(text[n], 0)
-            if depth == 0:
-                return n
-    return -1
-
-
-def take_functions(line: str) -> tuple[str, tuple[tuple[str, str], ...]]:
-    """Example: f() { id; }; f  ->  (":; f", (("f", "id;"),))
-
-    Every definition becomes ":", a command that does nothing, so the rest of the line stays valid.
-    Simplified: bash learns a function when it reaches it, here the whole line learns it at once."""
-    marks = quote_map(line)
-    kept, found, last = "", (), 0
-    for m in _FUNCTION.finditer(line):
-        begin = m.start() + len(m[0]) - len(m[0].lstrip(" \t\r\f\v"))
-        brace = m.end() - 1
-        if begin < last or marks[begin] != " " or marks[brace] != " ":
-            continue  # inside a body we already took, or inside quotes
-        end = _closing_brace(line, marks, brace)
-        if end < 0:
-            continue  # never closed: is_script() treats the line as a program
-        found += ((m["keyword"] or m["name"], line[brace + 1:end].strip()),)
-        kept += line[last:begin] + ":"
-        last = end + 1
-    return kept + line[last:], found
 
 
 def to_words(command: str) -> list[str]:

@@ -2,9 +2,15 @@
 
 All passwords and addresses below are made up. They are bait for the attacker."""
 
+import hashlib
+import posixpath
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 from . import machine
+from .packages import PACKAGES
+from .ubuntu_files import FILES
+from .procfs import proc_and_dev
 from .vfs import FakeFS, Node
 
 INSTALLED = datetime(2026, 3, 18, 8, 22, tzinfo=timezone.utc)
@@ -15,26 +21,47 @@ daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
 bin:x:2:2:bin:/bin:/usr/sbin/nologin
 sys:x:3:3:sys:/dev:/usr/sbin/nologin
 sync:x:4:65534:sync:/bin:/bin/sync
+games:x:5:60:games:/usr/games:/usr/sbin/nologin
+man:x:6:12:man:/var/cache/man:/usr/sbin/nologin
+lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin
 mail:x:8:8:mail:/var/mail:/usr/sbin/nologin
+news:x:9:9:news:/var/spool/news:/usr/sbin/nologin
+uucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin
+proxy:x:13:13:proxy:/bin:/usr/sbin/nologin
 www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin
 backup:x:34:34:backup:/var/backups:/usr/sbin/nologin
+list:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin
+irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin
+gnats:x:41:41:Gnats Bug-Reporting System (admin):/var/lib/gnats:/usr/sbin/nologin
 nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
-systemd-network:x:100:102:systemd Network Management,,,:/run/systemd:/usr/sbin/nologin
+_apt:x:100:65534::/nonexistent:/usr/sbin/nologin
+systemd-network:x:101:102:systemd Network Management,,,:/run/systemd:/usr/sbin/nologin
+systemd-resolve:x:102:103:systemd Resolver,,,:/run/systemd:/usr/sbin/nologin
 messagebus:x:103:104::/nonexistent:/usr/sbin/nologin
-sshd:x:105:65534::/run/sshd:/usr/sbin/nologin
-mysql:x:113:118:MySQL Server,,,:/nonexistent:/bin/false
+systemd-timesync:x:104:105:systemd Time Synchronization,,,:/run/systemd:/usr/sbin/nologin
+pollinate:x:105:1::/var/cache/pollinate:/bin/false
+sshd:x:106:65534::/run/sshd:/usr/sbin/nologin
+syslog:x:107:113::/home/syslog:/usr/sbin/nologin
+uuidd:x:108:114::/run/uuidd:/usr/sbin/nologin
+tcpdump:x:109:115::/nonexistent:/usr/sbin/nologin
+tss:x:110:116:TPM software stack,,,:/var/lib/tpm:/bin/false
+landscape:x:111:117::/var/lib/landscape:/usr/sbin/nologin
+fwupd-refresh:x:112:118:fwupd-refresh user,,,:/run/systemd:/usr/sbin/nologin
+usbmux:x:113:46:usbmux daemon,,,:/var/lib/usbmux:/usr/sbin/nologin
+mysql:x:114:120:MySQL Server,,,:/nonexistent:/bin/false
+lxd:x:999:100::/var/snap/lxd/common/lxd:/bin/false
 admin:x:1000:1000:Admin,,,:/home/admin:/bin/bash
 deploy:x:1001:1001::/home/deploy:/bin/bash
 """
 
 # random letters in the right format, there is no real password behind them
-_SHADOW = """root:$6$Qm7vXw2k$uN0fLr8sYcBzT5hKpE1aJdGx9oWqRi3ZtV6yMnC4bHlS2eDkFgPjUw7XvA0QsTrLm8NzYcBhKf1dEo5GiJp9/:20530:0:99999:7:::
-daemon:*:20530:0:99999:7:::
-www-data:*:20530:0:99999:7:::
-mysql:!:20530:0:99999:7:::
-admin:$6$c9TzLp4e$Wk3RbVn7XsYq1MfHdJu8GtAo5EiZl0PxCvB6NmKr2SgDwTy9UhFjQe4LaIc7OpXz1VsRkMb8WnGd3YqHtJf5/:20530:0:99999:7:::
-deploy:!:20530:0:99999:7:::
-"""
+_PASSWORD_HASHES = {
+    "root": "$6$Qm7vXw2k$uN0fLr8sYcBzT5hKpE1aJdGx9oWqRi3ZtV6yMnC4bHlS2eDkFgPjUw7XvA0QsTrLm8NzYcBhKf1dEo5GiJp9/",
+    "admin": "$6$c9TzLp4e$Wk3RbVn7XsYq1MfHdJu8GtAo5EiZl0PxCvB6NmKr2SgDwTy9UhFjQe4LaIc7OpXz1VsRkMb8WnGd3YqHtJf5/",
+}
+_LOCKED = ("mysql", "lxd", "deploy")  # "!": no password at all; system users have "*"
+_SHADOW = "".join(f"{name}:{_PASSWORD_HASHES.get(name, '!' if name in _LOCKED else '*')}:20530:0:99999:7:::\n"
+                  for name in (line.split(":")[0] for line in _PASSWD.splitlines()))
 
 _OS_RELEASE = """PRETTY_NAME="Ubuntu 22.04.4 LTS"
 NAME="Ubuntu"
@@ -107,6 +134,43 @@ ls -1t /home/admin/backups/*.sql.gz | tail -n +4 | xargs -r rm
 _BASHRC = """# ~/.bashrc: executed by bash(1) for non-login shells.
 export PS1='\\u@\\h:\\w\\$ '
 alias ll='ls -alF'
+"""
+
+# what the admin typed as root: it agrees with notes.txt, backup.sh and the services in machine.py
+_ROOT_HISTORY = """apt update && apt upgrade -y
+systemctl status nginx
+nginx -t
+systemctl reload nginx
+tail -n 50 /var/log/nginx/error.log
+cd /var/www/app
+git pull
+systemctl restart php8.1-fpm
+mysql -u root -p logistics
+df -h
+du -sh /home/admin/backups/*
+crontab -l
+vim /usr/local/bin/backup.sh
+/usr/local/bin/backup.sh
+ls -la /home/admin/backups
+free -m
+journalctl -u mysql --since today
+ufw status
+vim notes.txt
+history | tail
+exit
+"""
+
+_COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: {name}
+Source: https://launchpad.net/ubuntu/+source/{name}
+
+Files: *
+Copyright: the {name} authors
+License: GPL-2+
+
+Files: debian/*
+Copyright: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+License: GPL-2+
 """
 
 _CRONTAB = """SHELL=/bin/sh
@@ -216,6 +280,7 @@ def _company_files(now: datetime) -> dict[str, Node]:
         "/var/www/app/lib": _folder("deploy", mtime=UPDATED),
         "/var/www/app/lib/db.php": _file(_APP_DB, UPDATED, "deploy"),
         "/root/.bashrc": _file(_BASHRC),
+        "/root/.bash_history": _file(_ROOT_HISTORY, UPDATED - timedelta(days=12), mode="rw-------"),
         "/root/.ssh": _folder(mode="rwx------"),
         "/root/.ssh/authorized_keys": _file("", mode="rw-------"),
         "/root/notes.txt": _file("- move backups off this box!!\n- rotate app db password (ask deploy)\n",
@@ -229,9 +294,41 @@ def _programs(names: tuple[str, ...]) -> dict[str, Node]:
             for name in names}
 
 
-def build_disk(hostname: str, user: str, home: str, now: datetime, programs: tuple[str, ...] = ()) -> FakeFS:
-    """A fresh disk for a new session."""
-    nodes = {**_system_files(hostname, now), **_company_files(now), **_programs(programs)}
+@lru_cache(maxsize=1)
+def _package_files() -> dict[str, Node]:
+    """Thousands of small files, the same in every session, so they are built only once.
+    The .list and .md5sums of a package name its files, as dpkg keeps them."""
+    nodes = {path: _folder(mtime=UPDATED) for path in ("/usr/share/doc", "/var/lib/dpkg", "/var/lib/dpkg/info")}
+    for file in FILES:
+        path = "/" + file
+        folder = posixpath.dirname(path)
+        while folder not in nodes and folder != "/":
+            nodes[folder] = _folder()
+            folder = posixpath.dirname(folder)
+        nodes[path] = Node(fake_size=300 + sum(file.encode()) * 31 % 90000, mtime=INSTALLED)
+    for name in PACKAGES:
+        doc, info = f"/usr/share/doc/{name}", f"/var/lib/dpkg/info/{name}"
+        text = _COPYRIGHT.format(name=name)
+        changelog_size = 1200 + sum(name.encode()) * 7 % 40000
+        nodes[doc] = _folder()
+        nodes[f"{doc}/copyright"] = _file(text)
+        nodes[f"{doc}/changelog.Debian.gz"] = Node(fake_size=changelog_size, mtime=INSTALLED)
+        listed = ("/.", "/usr", "/usr/share", "/usr/share/doc", doc, f"{doc}/changelog.Debian.gz", f"{doc}/copyright")
+        nodes[f"{info}.list"] = _file("\n".join(listed) + "\n")
+        sums = {"changelog.Debian.gz": hashlib.md5(f"{name}{changelog_size}".encode()).hexdigest(),
+                "copyright": hashlib.md5(text.encode()).hexdigest()}
+        nodes[f"{info}.md5sums"] = _file("".join(f"{digest}  usr/share/doc/{name}/{file}\n"
+                                                 for file, digest in sums.items()))
+    return nodes
+
+
+def build_disk(hostname: str, user: str, home: str, now: datetime, programs: tuple[str, ...] = (),
+               booted: datetime | None = None, shell_pid: int = machine.SHELL_PID,
+               client_ip: str = machine.GATEWAY) -> FakeFS:
+    """A fresh disk for a new session. booted, shell_pid and client_ip go into /proc."""
+    booted = booted or now - machine.UPTIME_AT_START
+    nodes = {**_package_files(), **_system_files(hostname, now), **_company_files(now), **_programs(programs),
+             **proc_and_dev(user, now, booted, shell_pid, client_ip, _PASSWD)}
     if home not in nodes:
         nodes = {**nodes, home: _folder(user, "rwxr-x---"), f"{home}/.bashrc": _file(_BASHRC, owner=user)}
     return FakeFS(nodes)

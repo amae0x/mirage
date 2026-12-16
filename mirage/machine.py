@@ -11,6 +11,7 @@ KERNEL_BUILD = "#115-Ubuntu SMP Mon Apr 15 09:52:04 UTC 2024"
 UPTIME_AT_START = timedelta(days=47, hours=6, minutes=12)
 LOAD = "0.08, 0.05, 0.01"
 SHELL_PID = 48213  # around here the pids of new SSH sessions were when the honeypot started
+SSHD_BEFORE_SHELL = 23  # the "sshd: root@pts/0" of a session is this much older than its shell
 
 CPU_MODEL = "Intel(R) Xeon(R) Gold 6140 CPU @ 2.30GHz"
 CPU_COUNT = 4
@@ -18,6 +19,27 @@ CPU_COUNT = 4
 IP = "10.0.4.17"
 GATEWAY = "10.0.4.2"
 MAC = "52:54:00:8e:31:c7"
+CLIENT_PORT = 51844  # the attacker's side of their own SSH connection, as ss and /proc/net/tcp show it
+
+
+@dataclass(frozen=True)
+class Listener:
+    """A TCP port a service waits on. ss and /proc/net/tcp both read this list."""
+
+    ip: str
+    port: int
+    name: str
+    pid: int
+    uid: int
+    backlog: int
+    inode: int
+
+
+LISTENERS = (
+    Listener("127.0.0.1", 3306, "mysqld", 934, 114, 151, 23561),
+    Listener("0.0.0.0", 80, "nginx", 802, 0, 511, 21873),
+    Listener("0.0.0.0", 22, "sshd", 761, 0, 128, 20412),
+)
 
 # everything below is in kB
 MEM_TOTAL = 8131764
@@ -90,7 +112,7 @@ def processes(user: str, shell_pid: int = SHELL_PID) -> tuple[Process, ...]:
     kernel = tuple(Process("root", 2 + n, f"[{name}]", stat="I<" if "wq" in name else "S")
                    for n, name in enumerate(_KERNEL_THREADS))
     session = (
-        Process("root", shell_pid - 23, f"sshd: {user}@pts/0", 10896, 17172, "Ss", started_now=True),
+        Process("root", shell_pid - SSHD_BEFORE_SHELL, f"sshd: {user}@pts/0", 10896, 17172, "Ss", started_now=True),
         Process(user, shell_pid, "-bash", 5204, 8736, "Ss", "pts/0", started_now=True),
     )
     return (_SERVICES[0], *kernel, *_SERVICES[1:], *session)

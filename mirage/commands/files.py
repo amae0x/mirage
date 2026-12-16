@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 from datetime import timedelta
 
+from ..procfs import MOUNT_POINTS
 from ..vfs import Node
 from .base import Call, Command, FileError, Result, State, failed, human_size, join_lines, options, read_inputs
 
@@ -282,28 +283,58 @@ def chmod(state: State, call: Call) -> Result:
 
 
 # ---------- find, tee ----------
+_FIND_WITH_VALUE = ("-name", "-iname", "-type", "-maxdepth")
+MAX_VISITS = 20_000  # paths one find looks at: "find / / / / ..." must not walk the disk a thousand times
+_FIND_ALONE = ("-xdev", "-mount", "-print")
+
+
+def _find_tests(tests: list[str]) -> dict[str, str] | None:
+    """Example: ["-maxdepth", "4", "-xdev"] -> {"-maxdepth": "4", "-xdev": ""}. None for -perm, -exec and others."""
+    known, n = {}, 0
+    while n < len(tests):
+        if tests[n] in _FIND_ALONE:
+            known[tests[n]], n = "", n + 1
+        elif tests[n] in _FIND_WITH_VALUE and n + 1 < len(tests):
+            known[tests[n]], n = tests[n + 1], n + 2
+        else:
+            return None
+    return known
+
+
+def _on_other_disk(path: str, start: str) -> bool:
+    """-xdev: /proc, /dev and the others are file systems of their own; find shows the folder, not what is inside."""
+    return any(path.startswith(point + "/") and not (start + "/").startswith(point + "/") for point in MOUNT_POINTS)
+
+
 def find(state: State, call: Call) -> Result | None:
     split = next((i for i, arg in enumerate(call.args) if arg.startswith("-")), len(call.args))
-    roots, tests = call.args[:split] or (".",), call.args[split:]
-    known = dict(zip(tests[::2], tests[1::2]))
-    if len(tests) % 2 or not known.keys() <= {"-name", "-iname", "-type", "-maxdepth"}:
-        return None  # -perm, -exec and others
+    roots, known = list(dict.fromkeys(call.args[:split])) or ["."], _find_tests(list(call.args[split:]))
+    if known is None:
+        return None
+    one_disk = "-xdev" in known or "-mount" in known
+    visits_left = MAX_VISITS
     pattern = known.get("-name", known.get("-iname", "*").lower())
     depth = int(known["-maxdepth"]) if re.fullmatch(r"\d{1,3}", known.get("-maxdepth", "")) else 999
     out, errors = [], []
+    walked: set[str] = set()
     for root in roots:
+        if visits_left <= 0 or state.path(root) in walked:
+            continue  # "/", "//" and "/." are the same tree
+        walked.add(state.path(root))
         try:
             state.find(root)
         except FileError as exc:
             errors.append(f"find: ‘{root}’: {exc}")
             continue
         start = state.path(root)
-        for path in state.fs.walk(start):
+        for path in state.fs.walk(start)[:max(visits_left, 0)]:
+            visits_left -= 1
             inside = path[len(start):].strip("/")
             name = posixpath.basename(path) or "/"
             name = name.lower() if "-iname" in known else name
-            kind = "d" if state.fs.get(path).is_dir else "f"
-            if (state.is_hidden(path) or (inside and inside.count("/") + 1 > depth)
+            node = state.fs.get(path)
+            kind = "d" if node.is_dir else "l" if node.link else "f"
+            if (state.is_hidden(path) or (inside and inside.count("/") + 1 > depth) or (one_disk and _on_other_disk(path, start))
                     or known.get("-type", kind) != kind or not fnmatch.fnmatchcase(name, pattern)):
                 continue
             out.append(f"{root.rstrip('/')}/{inside}" if inside else root)
